@@ -77,6 +77,17 @@ variable "project_dir" {
   }
 }
 
+variable "open_timeout" {
+  description = "How many seconds to wait for the desktop and the project after the workspace starts. Raise it for repositories that take longer to clone."
+  type        = number
+  default     = 300
+
+  validation {
+    condition     = var.open_timeout >= 1 && floor(var.open_timeout) == var.open_timeout
+    error_message = "open_timeout must be a whole number of seconds, at least 1."
+  }
+}
+
 variable "editor_args" {
   description = "Extra command line arguments for the editor, for example [\"--rendering-method\", \"gl_compatibility\"]."
   type        = list(string)
@@ -107,8 +118,9 @@ locals {
   })
 
   start_script = templatefile("${path.module}/scripts/start.sh.tftpl", {
-    ARG_PROJECT_DIR = base64encode(var.project_dir != null ? trimsuffix(var.project_dir, "/") : "")
-    ARG_EDITOR_ARGS = join(" ", [for arg in var.editor_args : base64encode(arg)])
+    ARG_PROJECT_DIR  = base64encode(var.project_dir != null ? trimsuffix(var.project_dir, "/") : "")
+    ARG_OPEN_TIMEOUT = tostring(var.open_timeout)
+    ARG_EDITOR_ARGS  = join(" ", [for arg in var.editor_args : base64encode(arg)])
   })
 }
 

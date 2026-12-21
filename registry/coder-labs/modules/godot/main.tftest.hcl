@@ -71,6 +71,17 @@ run "rejects_relative_project_dir" {
   expect_failures = [var.project_dir]
 }
 
+run "rejects_zero_open_timeout" {
+  command = plan
+
+  variables {
+    agent_id     = "test-agent"
+    open_timeout = 0
+  }
+
+  expect_failures = [var.open_timeout]
+}
+
 run "rejects_release_url_with_trailing_slash" {
   command = plan
 

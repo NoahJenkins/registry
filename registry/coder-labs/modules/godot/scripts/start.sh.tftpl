@@ -14,7 +14,7 @@ done
 MODULE_DIR="$HOME/.coder-modules/coder-labs/godot"
 GODOT="$MODULE_DIR/bin/godot"
 LOG="$MODULE_DIR/logs/editor.log"
-WAIT_SECONDS="$${GODOT_DESKTOP_TIMEOUT:-300}"
+WAIT_SECONDS='${ARG_OPEN_TIMEOUT}'
 
 # Desktops can keep their X credentials and D-Bus address in a per-session
 # directory, so take them from a process already running in the session. Only
@@ -66,7 +66,7 @@ open_editor() {
   echo "Waiting for a desktop..."
   until join_desktop; do
     if [ "$SECONDS" -ge "$deadline" ]; then
-      echo "No desktop started within $WAIT_SECONDS seconds, so the editor was not opened. Add a desktop module, or set open_editor = false."
+      echo "No desktop started within $WAIT_SECONDS seconds, so the editor was not opened. Add a desktop module, raise open_timeout, or set open_editor = false."
       return 0
     fi
     sleep 1

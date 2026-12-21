@@ -293,10 +293,13 @@ describe("godot", () => {
   });
 
   test("opens the Project Manager when the project never appears", async () => {
-    const { id, runScript } = await setup({ project_dir: projectDir });
+    const { id, runScript } = await setup({
+      project_dir: projectDir,
+      open_timeout: "5",
+    });
     expectSuccess(await runScript("Install"));
     await startDesktop(id);
-    expectSuccess(await runScript("Start", { GODOT_DESKTOP_TIMEOUT: "5" }));
+    expectSuccess(await runScript("Start"));
     await waitFor(id, "[ -s /tmp/godot-started ]");
     expect(await readFileContainer(id, "/tmp/godot-started")).toContain(
       "--project-manager",
@@ -304,9 +307,9 @@ describe("godot", () => {
   });
 
   test("gives up without failing when there is no desktop", async () => {
-    const { id, runScript } = await setup();
+    const { id, runScript } = await setup({ open_timeout: "1" });
     expectSuccess(await runScript("Install"));
-    expectSuccess(await runScript("Start", { GODOT_DESKTOP_TIMEOUT: "1" }));
+    expectSuccess(await runScript("Start"));
     const log = `${root}/logs/editor.log`;
     await waitFor(id, `grep -q "No desktop started" ${log}`);
     expect((await run(id, "ls /tmp/godot-started")).exitCode).not.toBe(0);
