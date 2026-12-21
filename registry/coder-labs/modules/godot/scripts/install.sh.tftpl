@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Install Godot, and optionally its export templates, in the home directory.
+# Nothing here needs root.
+set -euo pipefail
+
+ARG_INSTALL_GODOT='${ARG_INSTALL_GODOT}'
+ARG_VERSION='${ARG_VERSION}'
+ARG_DOTNET='${ARG_DOTNET}'
+ARG_INSTALL_EXPORT_TEMPLATES='${ARG_INSTALL_EXPORT_TEMPLATES}'
+ARG_RELEASE_URL='${ARG_RELEASE_URL}'
+
+MODULE_DIR="$HOME/.coder-modules/coder-labs/godot"
+BIN_DIR="$MODULE_DIR/bin"
+DATA_DIR="$${XDG_DATA_HOME:-$HOME/.local/share}"
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+mkdir -p "$BIN_DIR"
+# Downloads are staged here rather than in /tmp, which can be a small tmpfs,
+# and so that finished installs are moved into place on the same filesystem.
+work=$(mktemp -d "$MODULE_DIR/download.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+# fetch <version> <file>: download a release file and check it against the
+# SHA512-SUMS.txt published with the release.
+fetch() {
+  local version="$1" file="$2" sum
+  command -v curl > /dev/null || die "curl is required to download Godot."
+  echo "Downloading $ARG_RELEASE_URL/$version/$file"
+  curl -fsSL --retry 3 -o "$work/SHA512-SUMS.txt" "$ARG_RELEASE_URL/$version/SHA512-SUMS.txt" \
+    || die "could not download SHA512-SUMS.txt for Godot $version from $ARG_RELEASE_URL."
+  sum=$(awk -v f="$file" '$2 == f { print $1 }' "$work/SHA512-SUMS.txt")
+  [ -n "$sum" ] || die "Godot $version does not publish $file."
+  curl -fsSL --retry 3 -o "$work/$file" "$ARG_RELEASE_URL/$version/$file" \
+    || die "could not download $file."
+  echo "$sum  $work/$file" | sha512sum -c - > /dev/null \
+    || die "$file does not match its published SHA-512 checksum."
+}
+
+extract() {
+  local archive="$1" dest="$2"
+  mkdir -p "$dest"
+  if command -v unzip > /dev/null; then
+    unzip -q "$archive" -d "$dest"
+  elif command -v python3 > /dev/null; then
+    python3 -m zipfile -e "$archive" "$dest"
+  elif command -v bsdtar > /dev/null; then
+    bsdtar -xf "$archive" -C "$dest"
+  else
+    die "unzip, python3 or bsdtar is required to extract Godot."
+  fi
+}
+
+install_godot() {
+  local arch name file dir
+  case "$(uname -m)" in
+    x86_64 | amd64) arch=x86_64 ;;
+    aarch64 | arm64) arch=arm64 ;;
+    *) die "Godot publishes no Linux build for $(uname -m)." ;;
+  esac
+
+  # The .NET build is named differently, and its zip has a top-level directory
+  # that holds the binary next to the GodotSharp assemblies it loads.
+  if [ "$ARG_DOTNET" = "true" ]; then
+    dir="$MODULE_DIR/versions/$ARG_VERSION-dotnet"
+    file="Godot_v$${ARG_VERSION}_mono_linux_$arch.zip"
+    name="Godot_v$${ARG_VERSION}_mono_linux.$arch"
+  else
+    dir="$MODULE_DIR/versions/$ARG_VERSION"
+    file="Godot_v$${ARG_VERSION}_linux.$arch.zip"
+    name="Godot_v$${ARG_VERSION}_linux.$arch"
+  fi
+
+  if [ -x "$dir/$name" ]; then
+    echo "Godot $ARG_VERSION is already installed."
+  else
+    fetch "$ARG_VERSION" "$file"
+    extract "$work/$file" "$work/godot"
+    if [ "$ARG_DOTNET" = "true" ]; then
+      mv "$work/godot/$${file%.zip}"/* "$work/godot/"
+    fi
+    chmod +x "$work/godot/$name"
+    mkdir -p "$MODULE_DIR/versions"
+    rm -rf "$dir"
+    mv "$work/godot" "$dir"
+  fi
+  GODOT="$dir/$name"
+}
+
+find_godot() {
+  GODOT=$(command -v godot || command -v godot4) \
+    || die "install_godot is false, but neither godot nor godot4 is on PATH."
+}
+
+install_export_templates() {
+  # `godot --version` prints 4.8.stable.official.<hash>, or
+  # 4.8.stable.mono.official.<hash> for the .NET build. Godot looks templates
+  # up by the part before the build name, and releases are tagged 4.8-stable.
+  local reported id version file dir
+  reported=$("$GODOT" --version | tail -n 1)
+  id=$(echo "$reported" | grep -oE '^[0-9]+(\.[0-9]+)+\.[a-z]+[0-9]*(\.mono)?') \
+    || die "could not read a version from '$reported'."
+  version=$(echo "$${id%.mono}" | sed -E 's/\.([a-z]+[0-9]*)$/-\1/')
+  dir="$DATA_DIR/godot/export_templates/$id"
+
+  if [ -f "$dir/version.txt" ]; then
+    echo "Export templates for $id are already installed."
+    return 0
+  fi
+  case "$id" in
+    *.mono) file="Godot_v$${version}_mono_export_templates.tpz" ;;
+    *) file="Godot_v$${version}_export_templates.tpz" ;;
+  esac
+  fetch "$version" "$file"
+  extract "$work/$file" "$work/export"
+  mkdir -p "$(dirname "$dir")"
+  rm -rf "$dir"
+  mv "$work/export/templates" "$dir"
+  echo "Installed export templates in $dir"
+}
+
+if [ "$ARG_INSTALL_GODOT" = "true" ]; then
+  install_godot
+else
+  find_godot
+fi
+
+GODOT=$(readlink -f "$GODOT")
+ln -sfn "$GODOT" "$BIN_DIR/godot"
+if [ -n "$${CODER_SCRIPT_BIN_DIR:-}" ]; then
+  mkdir -p "$CODER_SCRIPT_BIN_DIR"
+  ln -sfn "$GODOT" "$CODER_SCRIPT_BIN_DIR/godot"
+fi
+
+mkdir -p "$DATA_DIR/applications"
+cat > "$DATA_DIR/applications/godot.desktop" << DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Godot Engine
+Comment=Game engine and editor
+Exec="$BIN_DIR/godot" %f
+Icon=applications-games
+Categories=Development;IDE;
+MimeType=application/x-godot-project;
+DESKTOP
+
+if [ "$ARG_DOTNET" = "true" ] && ! command -v dotnet > /dev/null; then
+  echo "WARNING: the .NET SDK (dotnet) was not found. C# projects will not build without it." >&2
+fi
+
+if [ "$ARG_INSTALL_EXPORT_TEMPLATES" = "true" ]; then
+  install_export_templates
+fi
+
+echo "Godot $("$GODOT" --version | tail -n 1) is ready at $GODOT"
