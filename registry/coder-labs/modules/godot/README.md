@@ -71,7 +71,9 @@ module "godot" {
 
 ## Workspaces Without a GPU
 
-Godot falls back to rendering on the CPU. That is enough for 2D and simple 3D scenes. The Compatibility renderer is the lightest, and `editor_args` selects it for the editor without changing the project:
+Godot falls back to rendering on the CPU. That is enough for 2D games, and for editing small 3D scenes. Playing 3D games needs a GPU: on a 12-core laptop, Godot's simplest 3D demo runs at about 15 frames per second without one, and a small platformer at 6.
+
+The Compatibility renderer is the lightest, and `editor_args` selects it for the editor without changing the project. Games started from the editor still use the renderer in the project's settings:
 
 ```tf
 module "godot" {

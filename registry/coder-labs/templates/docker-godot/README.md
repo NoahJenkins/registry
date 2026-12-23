@@ -26,7 +26,7 @@ AI agents in the workspace get a skill for checking, running, and exporting Godo
 - The Coder deployment needs [HTTPS](https://coder.com/docs/admin/setup#tls--reverse-proxy), which the desktop stream requires, and a [wildcard access URL](https://coder.com/docs/admin/networking/wildcard-access-url), which the Playtest app requires. A deployment at `http://localhost` works for a trial, with `CODER_WILDCARD_ACCESS_URL=*.localhost:3000`.
 - A workspace on an NVIDIA GPU needs the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) v1.20.1 or higher on the Docker host, with its `nvidia` runtime registered with Docker (`sudo nvidia-ctk runtime configure --runtime=docker`).
 
-Without a GPU, Godot renders on the CPU. That is enough for 2D and simple 3D games.
+Without a GPU, Godot renders on the CPU. That is enough for 2D games, and for editing small 3D scenes, but 3D games run slowly.
 
 ## Private Repositories
 
