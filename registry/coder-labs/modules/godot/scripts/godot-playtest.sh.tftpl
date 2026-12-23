@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# godot-playtest: export the project for the web and publish it to the
+# workspace's Playtest app. Installed by the coder-labs/godot module.
+set -euo pipefail
+
+PROJECT_DIR=$(echo -n '${ARG_PROJECT_DIR}' | base64 -d)
+PROJECT_DIR="$${PROJECT_DIR/#\~\//$HOME/}"
+APP_SLUG='${ARG_PLAYTEST_SLUG}'
+
+MODULE_DIR="$HOME/.coder-modules/coder-labs/godot"
+GODOT="$MODULE_DIR/bin/godot"
+PLAYTEST_DIR="$MODULE_DIR/playtest"
+LOG="$MODULE_DIR/logs/playtest.log"
+
+usage() {
+  cat << USAGE
+Usage: godot-playtest [--preset NAME] [--add-preset] [PROJECT_DIR]
+
+Export a Godot project for the web and publish it to the Playtest app.
+
+  --preset NAME   Use this export preset instead of the first Web preset.
+  --add-preset    Add a Web preset to export_presets.cfg if there is none.
+
+The project defaults to $${PROJECT_DIR:-the current directory}.
+USAGE
+}
+
+die() {
+  echo "godot-playtest: $*" >&2
+  exit 1
+}
+
+preset=
+add_preset=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --preset)
+      [ $# -ge 2 ] || die "--preset needs a name."
+      preset="$2"
+      shift
+      ;;
+    --add-preset) add_preset=true ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    -*)
+      usage >&2
+      exit 2
+      ;;
+    *) PROJECT_DIR="$1" ;;
+  esac
+  shift
+done
+
+PROJECT_DIR=$(cd "$${PROJECT_DIR:-.}" 2> /dev/null && pwd) || die "the project directory does not exist yet."
+[ -f "$PROJECT_DIR/project.godot" ] || die "no project.godot in $PROJECT_DIR."
+presets="$PROJECT_DIR/export_presets.cfg"
+
+# Prints the name of the first preset whose platform is Web.
+web_preset() {
+  [ -f "$presets" ] || return 0
+  awk '
+    /^\[/ { name = "" }
+    /^name="/ { name = $0; sub(/^name="/, "", name); sub(/"$/, "", name) }
+    /^platform="Web"$/ { print name; exit }
+  ' "$presets"
+}
+
+append_web_preset() {
+  local index=0
+  if [ -f "$presets" ]; then
+    index=$(grep -cE '^\[preset\.[0-9]+\]$' "$presets" || true)
+  fi
+  cat >> "$presets" << PRESET
+
+[preset.$index]
+
+name="Web"
+platform="Web"
+runnable=true
+export_filter="all_resources"
+include_filter=""
+exclude_filter=""
+export_path=""
+
+[preset.$index.options]
+
+variant/thread_support=false
+PRESET
+  echo "Added a Web preset to $presets"
+}
+
+[ -n "$preset" ] || preset=$(web_preset)
+if [ -z "$preset" ]; then
+  if [ "$add_preset" = false ] && [ -t 0 ]; then
+    read -r -p "This project has no Web export preset. Add one to export_presets.cfg? [Y/n] " answer
+    case "$answer" in
+      "" | [Yy]*) add_preset=true ;;
+    esac
+  fi
+  [ "$add_preset" = true ] || die "the project has no Web export preset. Add one in Project > Export, or run godot-playtest --add-preset."
+  append_web_preset
+  preset=Web
+fi
+
+mkdir -p "$PLAYTEST_DIR"
+build=$(mktemp -d "$PLAYTEST_DIR/build.XXXXXX")
+trap 'rm -rf "$build"' EXIT
+
+echo "Exporting \"$preset\" from $PROJECT_DIR ..."
+status=0
+"$GODOT" --headless --path "$PROJECT_DIR" --export-release "$preset" "$build/index.html" > "$LOG" 2>&1 || status=$?
+if [ "$status" -ne 0 ] || [ ! -s "$build/index.html" ]; then
+  grep -E 'ERROR|No export template' "$LOG" | tail -n 15 >&2 || tail -n 15 "$LOG" >&2
+  die "the export failed. The full log is $LOG"
+fi
+
+# The engine alone is more than 30 MB, and compresses to about a quarter.
+if command -v gzip > /dev/null; then
+  find "$build" -type f \( -name '*.wasm' -o -name '*.pck' -o -name '*.js' \) -exec gzip -k {} +
+fi
+
+trap - EXIT
+ln -s "$build" "$build.link"
+mv -Tf "$build.link" "$PLAYTEST_DIR/current"
+find "$PLAYTEST_DIR" -mindepth 1 -maxdepth 1 -type d ! -path "$build" -exec rm -rf {} +
+
+echo "Published. Players who already have it open need to reload."
+if [ -n "$${VSCODE_PROXY_URI:-}" ]; then
+  url="$${VSCODE_PROXY_URI//\{\{port\}\}/$APP_SLUG}"
+  echo "$${url%/}/"
+fi

@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Install Godot, and optionally its export templates, in the home directory.
-# Nothing here needs root.
+# Install Godot, its export templates, and the module's helpers in the home
+# directory. Nothing here needs root.
 set -euo pipefail
 
 ARG_INSTALL_GODOT='${ARG_INSTALL_GODOT}'
 ARG_VERSION='${ARG_VERSION}'
 ARG_DOTNET='${ARG_DOTNET}'
-ARG_INSTALL_EXPORT_TEMPLATES='${ARG_INSTALL_EXPORT_TEMPLATES}'
+ARG_EXPORT_PLATFORMS='${ARG_EXPORT_PLATFORMS}'
 ARG_RELEASE_URL='${ARG_RELEASE_URL}'
+ARG_PLAYTEST='${ARG_PLAYTEST}'
+ARG_AGENT_SKILL='${ARG_AGENT_SKILL}'
+ARG_EDITOR_SETTINGS=$(echo -n '${ARG_EDITOR_SETTINGS}' | base64 -d)
 
 MODULE_DIR="$HOME/.coder-modules/coder-labs/godot"
 BIN_DIR="$MODULE_DIR/bin"
@@ -18,7 +21,7 @@ die() {
   exit 1
 }
 
-mkdir -p "$BIN_DIR"
+mkdir -p "$BIN_DIR" "$MODULE_DIR/scripts" "$MODULE_DIR/logs"
 # Downloads are staged here rather than in /tmp, which can be a small tmpfs,
 # and so that finished installs are moved into place on the same filesystem.
 work=$(mktemp -d "$MODULE_DIR/download.XXXXXX")
@@ -40,15 +43,26 @@ fetch() {
     || die "$file does not match its published SHA-512 checksum."
 }
 
+# extract <archive> <directory> [pattern...]: patterns select files, and all of
+# them are extracted without one. Patterns that match nothing are ignored.
 extract() {
   local archive="$1" dest="$2"
+  shift 2
   mkdir -p "$dest"
   if command -v unzip > /dev/null; then
-    unzip -q "$archive" -d "$dest"
+    unzip -q "$archive" "$@" -d "$dest" || [ $? -eq 11 ]
   elif command -v python3 > /dev/null; then
-    python3 -m zipfile -e "$archive" "$dest"
+    python3 - "$archive" "$dest" "$@" << 'PYTHON'
+import fnmatch, sys, zipfile
+
+archive, dest, *patterns = sys.argv[1:]
+with zipfile.ZipFile(archive) as z:
+    for name in z.namelist():
+        if not patterns or any(fnmatch.fnmatch(name, p) for p in patterns):
+            z.extract(name, dest)
+PYTHON
   elif command -v bsdtar > /dev/null; then
-    bsdtar -xf "$archive" -C "$dest"
+    bsdtar -xf "$archive" -C "$dest" "$@" || [ $# -gt 0 ]
   else
     die "unzip, python3 or bsdtar is required to extract Godot."
   fi
@@ -99,14 +113,21 @@ install_export_templates() {
   # `godot --version` prints 4.8.stable.official.<hash>, or
   # 4.8.stable.mono.official.<hash> for the .NET build. Godot looks templates
   # up by the part before the build name, and releases are tagged 4.8-stable.
-  local reported id version file dir
+  local reported id version file dir platform
+  local missing=() patterns=()
   reported=$("$GODOT" --version | tail -n 1)
   id=$(echo "$reported" | grep -oE '^[0-9]+(\.[0-9]+)+\.[a-z]+[0-9]*(\.mono)?') \
     || die "could not read a version from '$reported'."
   version=$(echo "$${id%.mono}" | sed -E 's/\.([a-z]+[0-9]*)$/-\1/')
   dir="$DATA_DIR/godot/export_templates/$id"
 
-  if [ -f "$dir/version.txt" ]; then
+  for platform in $ARG_EXPORT_PLATFORMS; do
+    if ! compgen -G "$dir/$platform*" > /dev/null; then
+      missing+=("$platform")
+      patterns+=("templates/$platform*")
+    fi
+  done
+  if [ $${#missing[@]} -eq 0 ]; then
     echo "Export templates for $id are already installed."
     return 0
   fi
@@ -115,11 +136,85 @@ install_export_templates() {
     *) file="Godot_v$${version}_export_templates.tpz" ;;
   esac
   fetch "$version" "$file"
-  extract "$work/$file" "$work/export"
-  mkdir -p "$(dirname "$dir")"
-  rm -rf "$dir"
-  mv "$work/export/templates" "$dir"
-  echo "Installed export templates in $dir"
+  # All platforms share one archive. Keep what is needed: the whole set takes
+  # about 2 GB.
+  extract "$work/$file" "$work/export" 'templates/version.txt' 'templates/icudt*' "$${patterns[@]}"
+  for platform in "$${missing[@]}"; do
+    compgen -G "$work/export/templates/$platform*" > /dev/null \
+      || die "Godot $version has no export templates for $platform."
+  done
+  mkdir -p "$dir"
+  mv -f "$work/export/templates"/* "$dir/"
+  echo "Installed export templates for $${missing[*]} in $dir"
+}
+
+# install_helper <name> <base64 content>: put a command on PATH.
+install_helper() {
+  echo -n "$2" | base64 -d > "$BIN_DIR/$1"
+  chmod +x "$BIN_DIR/$1"
+  link_command "$BIN_DIR/$1" "$1"
+}
+
+link_command() {
+  if [ -n "$${CODER_SCRIPT_BIN_DIR:-}" ]; then
+    mkdir -p "$CODER_SCRIPT_BIN_DIR"
+    ln -sfn "$1" "$CODER_SCRIPT_BIN_DIR/$2"
+  fi
+}
+
+# Coder Agents scans ~/.coder/skills, Claude Code reads ~/.claude/skills, and
+# Codex and other agents read ~/.agents/skills. These are copies because agents
+# can refuse links that leave the directory they scan.
+install_agent_skill() {
+  local dir
+  for dir in "$HOME/.coder/skills" "$HOME/.claude/skills" "$HOME/.agents/skills"; do
+    mkdir -p "$dir/godot"
+    echo -n '${ARG_SKILL}' | base64 -d > "$dir/godot/SKILL.md"
+  done
+}
+
+# Godot writes every setting to its file, changed or not, so the file cannot
+# tell a user's choice from a default. Apply each value once, and remember it,
+# so that users can change it afterwards.
+apply_editor_settings() {
+  local minor config_dir file applied older line key
+  minor=$("$GODOT" --version | tail -n 1 | grep -oE '^4\.[0-9]+')
+  config_dir="$${XDG_CONFIG_HOME:-$HOME/.config}/godot"
+  # Before 4.3, all of Godot 4 shared one file.
+  [ "$${minor#4.}" -ge 3 ] || minor=4
+  file="$config_dir/editor_settings-$minor.tres"
+  applied="$MODULE_DIR/applied-editor-settings-$minor"
+  mkdir -p "$config_dir"
+  touch "$applied"
+
+  if [ ! -f "$file" ]; then
+    # Godot takes over the settings of the previous version when it creates
+    # the file, which it does not do once the file exists.
+    older=$(find "$config_dir" -maxdepth 1 -name 'editor_settings-4*.tres' | sort -V | tail -n 1)
+    if [ -n "$older" ]; then
+      cp "$older" "$file"
+    else
+      printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\n' > "$file"
+    fi
+  fi
+
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    key="$${line%% = *}"
+    if grep -qxF -- "$line" "$applied"; then
+      continue
+    fi
+    KEY="$key" LINE="$line" awk '
+      index($0, ENVIRON["KEY"] " = ") == 1 { if (!done) print ENVIRON["LINE"]; done = 1; next }
+      { print }
+      END { if (!done) print ENVIRON["LINE"] }
+    ' "$file" > "$work/settings"
+    cat "$work/settings" > "$file"
+    KEY="$key" awk 'index($0, ENVIRON["KEY"] " = ") != 1' "$applied" > "$work/applied"
+    echo "$line" >> "$work/applied"
+    cat "$work/applied" > "$applied"
+    echo "Applied editor setting $key"
+  done <<< "$ARG_EDITOR_SETTINGS"
 }
 
 if [ "$ARG_INSTALL_GODOT" = "true" ]; then
@@ -130,9 +225,21 @@ fi
 
 GODOT=$(readlink -f "$GODOT")
 ln -sfn "$GODOT" "$BIN_DIR/godot"
-if [ -n "$${CODER_SCRIPT_BIN_DIR:-}" ]; then
-  mkdir -p "$CODER_SCRIPT_BIN_DIR"
-  ln -sfn "$GODOT" "$CODER_SCRIPT_BIN_DIR/godot"
+link_command "$GODOT" godot
+
+install_helper godot-desktop '${ARG_DESKTOP_SCRIPT}'
+install_helper godot-check '${ARG_CHECK_SCRIPT}'
+echo -n '${ARG_CHECK_GD}' | base64 -d > "$MODULE_DIR/scripts/check.gd"
+echo -n '${ARG_CHECK_SCENE}' | base64 -d > "$MODULE_DIR/scripts/check.tscn"
+if [ "$ARG_PLAYTEST" = "true" ]; then
+  install_helper godot-playtest '${ARG_PLAYTEST_SCRIPT}'
+fi
+echo -n '${ARG_SERVER}' | base64 -d > "$MODULE_DIR/scripts/server.py"
+if [ "$ARG_AGENT_SKILL" = "true" ]; then
+  install_agent_skill
+fi
+if [ -n "$ARG_EDITOR_SETTINGS" ]; then
+  apply_editor_settings
 fi
 
 mkdir -p "$DATA_DIR/applications"
@@ -151,7 +258,7 @@ if [ "$ARG_DOTNET" = "true" ] && ! command -v dotnet > /dev/null; then
   echo "WARNING: the .NET SDK (dotnet) was not found. C# projects will not build without it." >&2
 fi
 
-if [ "$ARG_INSTALL_EXPORT_TEMPLATES" = "true" ]; then
+if [ -n "$ARG_EXPORT_PLATFORMS" ]; then
   install_export_templates
 fi
 

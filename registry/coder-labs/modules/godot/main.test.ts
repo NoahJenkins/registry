@@ -49,7 +49,18 @@ arch = "arm64" if platform.machine() in ("aarch64", "arm64") else "x86_64"
 def godot(version):
     return f"""#!/usr/bin/env bash
 if [ "$1" = "--version" ]; then echo {version}.official.0123abcd; exit 0; fi
-printf '%s\\\\n' "DISPLAY=$DISPLAY" "XAUTHORITY=$XAUTHORITY" "$@" > /tmp/godot-started
+case "$*" in *check.tscn) cat /tmp/check-output; exit 0 ;; *--import) exit 0 ;; esac
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--export-release" ]; then
+    echo "<title>$2</title>" > "$3"
+    head -c 100000 /dev/zero > "$(dirname "$3")/index.wasm"
+    exit 0
+  fi
+  ARGS+=("$1"); shift
+done
+printf '%s\\\\n' "DISPLAY=$DISPLAY" "XAUTHORITY=$XAUTHORITY" "PULSE=$PULSE_SERVER,$PULSE_RUNTIME_PATH" "\${{ARGS[@]}}" > /tmp/godot-started
+echo started >> /tmp/godot-starts
+[ ! -e /tmp/godot-stays-open ] || sleep 600
 """
 
 def archive(name, files):
@@ -65,8 +76,16 @@ archive(f"{mono}.zip", {
     f"{mono}/Godot_v4.8-stable_mono_linux.{arch}": godot("4.8.stable.mono"),
     f"{mono}/GodotSharp/Api/GodotSharp.dll": "dll",
 })
-archive("Godot_v4.8-stable_export_templates.tpz", {"templates/version.txt": "4.8.stable"})
-archive("Godot_v4.8-stable_mono_export_templates.tpz", {"templates/version.txt": "4.8.stable.mono"})
+archive("Godot_v4.8-stable_export_templates.tpz", {
+    "templates/version.txt": "4.8.stable",
+    "templates/web_release.zip": "web",
+    "templates/linux_release.x86_64": "linux",
+    "templates/macos.zip": "macos",
+})
+archive("Godot_v4.8-stable_mono_export_templates.tpz", {
+    "templates/version.txt": "4.8.stable.mono",
+    "templates/web_release.zip": "web",
+})
 with open(f"{root}/SHA512-SUMS.txt", "w") as sums:
     for name in sorted(os.listdir(root)):
         if name != "SHA512-SUMS.txt":
@@ -179,6 +198,7 @@ time.sleep(3600)
   await run(id, "nohup python3 /tmp/session.py > /tmp/session.log 2>&1 &", {
     DISPLAY: ":42.0",
     XAUTHORITY: "/tmp/session-x/Xauthority",
+    PULSE_SERVER: "unix:/tmp/session-x/pulse",
   });
   await waitFor(id, "[ -S /tmp/.X11-unix/X42 ]");
 };
@@ -217,7 +237,7 @@ describe("godot", () => {
   test("installs the .NET build with its assemblies and templates", async () => {
     const { id, runScript } = await setup({
       dotnet: true,
-      install_export_templates: true,
+      export_platforms: '["web"]',
     });
     const resp = await runScript("Install");
     expectSuccess(resp);
@@ -240,7 +260,7 @@ describe("godot", () => {
     const { id, runScript } = await setup({
       install_godot: false,
       godot_version: "4.7-stable",
-      install_export_templates: true,
+      export_platforms: '["web"]',
     });
     const missing = await runScript("Install");
     expect(missing.exitCode).not.toBe(0);
@@ -260,6 +280,173 @@ describe("godot", () => {
     ).toBe("4.8.stable");
   });
 
+  test("keeps only the export templates of the chosen platforms", async () => {
+    const vars = { export_platforms: '["web"]' };
+    const { id, runScript } = await setup(vars);
+    expectSuccess(await runScript("Install"));
+    const list = async () =>
+      (await run(id, `ls ${templatesDir}/4.8.stable`)).stdout
+        .trim()
+        .split("\n");
+    expect(await list()).toEqual(["version.txt", "web_release.zip"]);
+
+    // Adding a platform later completes the set.
+    const more = await runTerraformApply(moduleDir, {
+      agent_id: "foo",
+      release_url: `http://127.0.0.1:${(await readFileContainer(id, "/tmp/mirror-port")).trim()}`,
+      export_platforms: '["web","linux"]',
+    });
+    await writeExecutable({
+      containerId: id,
+      filePath: "/tmp/more.sh",
+      content: scriptNamed(more, "Godot: Install Script"),
+    });
+    expectSuccess(await run(id, "/tmp/more.sh"));
+    expect(await list()).toEqual([
+      "linux_release.x86_64",
+      "version.txt",
+      "web_release.zip",
+    ]);
+  });
+
+  test("applies each editor setting once", async () => {
+    const { id, runScript } = await setup({
+      editor_settings: JSON.stringify({
+        "interface/theme/color_preset": "Light",
+        "text_editor/external/use_external_editor": true,
+      }),
+    });
+    const file = "/home/coder/.config/godot/editor_settings-4.8.tres";
+    // What Godot leaves behind: every setting, also those at their default.
+    const previous =
+      '[gd_resource type="EditorSettings" format=3]\n\n[resource]\n' +
+      'interface/theme/color_preset = "Default"\n' +
+      "interface/editor/display_scale = 2\n";
+    await run(
+      id,
+      `mkdir -p ~/.config/godot && printf '%s' "$PREVIOUS" > ~/.config/godot/editor_settings-4.7.tres`,
+      { PREVIOUS: previous },
+    );
+    expectSuccess(await runScript("Install"));
+    expect(await readFileContainer(id, file)).toBe(
+      previous.replace("Default", "Light") +
+        "text_editor/external/use_external_editor = true\n",
+    );
+
+    await run(id, `sed -i s/Light/Black/ ${file}`);
+    expectSuccess(await runScript("Install"));
+    expect(await readFileContainer(id, file)).toContain(
+      'interface/theme/color_preset = "Black"',
+    );
+  });
+
+  test("the Godot button opens the editor once and points at the desktop", async () => {
+    const { id, runScript } = await setup({
+      desktop_app: "selkies",
+      launcher_port: "16015",
+      open_timeout: "1",
+    });
+    expectSuccess(await runScript("Install"));
+    expectSuccess(await runScript("Start"));
+    // Nothing opened at startup, because there was no desktop yet.
+    await waitFor(id, `grep -q "No desktop" ${root}/logs/editor.log`);
+    await run(id, "touch /tmp/godot-stays-open");
+    await startDesktop(id);
+
+    const click = () => run(id, "curl -fsS http://127.0.0.1:16015/");
+    expect((await click()).stdout).toContain('const desktop = "selkies"');
+    await waitFor(id, "[ -s /tmp/godot-starts ]");
+    await click();
+    await waitFor(id, `grep -q "already open" ${root}/logs/editor.log`);
+    expect(await readFileContainer(id, "/tmp/godot-starts")).toBe("started\n");
+  });
+
+  test("godot-check fails on broken scripts and on unfinished checks", async () => {
+    const { id, runScript } = await setup({
+      editor: "none",
+      project_dir: "~/my game",
+    });
+    expectSuccess(await runScript("Install"));
+    await run(
+      id,
+      `mkdir -p "${projectDir}" && touch "${projectDir}/project.godot"`,
+    );
+    // Godot itself exits with status 0 in all of these cases.
+    const check = (output: string) =>
+      run(
+        id,
+        `printf '%s' "$OUTPUT" > /tmp/check-output; ${scriptBinDir}/godot-check`,
+        { OUTPUT: output },
+      );
+    const good = await check("GODOT-CHECK done 3\n");
+    expectSuccess(good);
+    expect(good.stdout).toContain("All 3 scripts compile.");
+
+    const bad = await check(
+      "SCRIPT ERROR: Parse Error\n  at: x\nGODOT-CHECK broken res://x.gd\nGODOT-CHECK done 3\n",
+    );
+    expect(bad.exitCode).toBe(1);
+    expect(bad.stderr).toContain("SCRIPT ERROR: Parse Error");
+    expect(bad.stderr).toContain("res://x.gd");
+
+    expect((await check("an autoload quit the game\n")).exitCode).toBe(1);
+  });
+
+  test("publishes a web build to the Playtest app", async () => {
+    const { id, runScript } = await setup({
+      editor: "none",
+      playtest: true,
+      playtest_port: "16016",
+      project_dir: "~/my game",
+    });
+    expectSuccess(await runScript("Install"));
+    expectSuccess(await runScript("Start"));
+    const get = (args = "") =>
+      run(id, `curl -sS ${args} http://127.0.0.1:16016/index.html`);
+    await waitFor(id, "curl -fsS http://127.0.0.1:16016/healthz");
+    expect((await get()).stdout).toContain("Nothing to play yet");
+
+    await run(
+      id,
+      `mkdir -p "${projectDir}" && touch "${projectDir}/project.godot"`,
+    );
+    const publish = (args = "") =>
+      run(id, `${scriptBinDir}/godot-playtest ${args}`, {
+        VSCODE_PROXY_URI: "https://{{port}}--ws--alice.example.com",
+      });
+    const refused = await publish();
+    expect(refused.exitCode).not.toBe(0);
+    expect(refused.stderr).toContain("no Web export preset");
+
+    const published = await publish("--add-preset");
+    expectSuccess(published);
+    expect(published.stdout).toContain(
+      "https://playtest--ws--alice.example.com/",
+    );
+    const page = await get("-i");
+    expect(page.stdout).toContain("<title>Web</title>");
+    expect(page.stdout).toContain("Cross-Origin-Embedder-Policy: require-corp");
+
+    const wasm = await run(
+      id,
+      `curl -sS --compressed -D /dev/stderr http://127.0.0.1:16016/index.wasm | wc -c`,
+    );
+    expect(wasm.stdout.trim()).toBe("100000");
+    expect(wasm.stderr).toContain("Content-Encoding: gzip");
+
+    // The preset is there now, and only the newest build is kept.
+    expectSuccess(await publish());
+    const builds = await run(id, `ls -d ${root}/playtest/build.*`);
+    expect(builds.stdout.trim().split("\n")).toHaveLength(1);
+    expect((await get()).stdout).toContain("<title>Web</title>");
+
+    const outside = await run(
+      id,
+      "curl -s -o /dev/null -w '%{http_code}' --path-as-is http://127.0.0.1:16016/../../bin/godot-playtest",
+    );
+    expect(outside.stdout).toBe("404");
+  });
+
   test("opens the project on the desktop once its clone finishes", async () => {
     const { id, runScript } = await setup({
       // The form in which the git-clone module outputs its directory.
@@ -268,7 +455,13 @@ describe("godot", () => {
     });
     expectSuccess(await runScript("Install"));
     // The start script returns before there is a desktop or a project.
-    expectSuccess(await runScript("Start"));
+    // The image's own sound settings must not reach the session.
+    expectSuccess(
+      await runScript("Start", {
+        PULSE_SERVER: "unix:/image/pulse",
+        PULSE_RUNTIME_PATH: "/image",
+      }),
+    );
     await run(
       id,
       `mkdir -p "${projectDir}/.git" && touch "${projectDir}/.git/index.lock" "${projectDir}/project.godot"`,
@@ -284,6 +477,7 @@ describe("godot", () => {
     ).toEqual([
       "DISPLAY=:42.0",
       "XAUTHORITY=/tmp/session-x/Xauthority",
+      "PULSE=unix:/tmp/session-x/pulse,",
       "--editor",
       "--path",
       projectDir,

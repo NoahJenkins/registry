@@ -1,104 +1,27 @@
 #!/usr/bin/env bash
-# Open the Godot editor on the workspace's desktop, whichever module or image
-# provides it. This waits in the background, so a slow or missing desktop does
-# not hold up the workspace.
+# Start the editor and the server behind the module's dashboard apps. Both run
+# in the background, so a slow or missing desktop does not hold up the
+# workspace.
 set -euo pipefail
 
-PROJECT_DIR=$(echo -n '${ARG_PROJECT_DIR}' | base64 -d)
-PROJECT_DIR="$${PROJECT_DIR/#\~\//$HOME/}"
-EDITOR_ARGS=()
-for arg in ${ARG_EDITOR_ARGS}; do
-  EDITOR_ARGS+=("$(echo -n "$arg" | base64 -d)")
-done
+ARG_EDITOR='${ARG_EDITOR}'
+ARG_OPEN_TIMEOUT='${ARG_OPEN_TIMEOUT}'
+SERVER_ARGS=(${ARG_SERVER_ARGS})
 
 MODULE_DIR="$HOME/.coder-modules/coder-labs/godot"
-GODOT="$MODULE_DIR/bin/godot"
-LOG="$MODULE_DIR/logs/editor.log"
-WAIT_SECONDS='${ARG_OPEN_TIMEOUT}'
+LOG_DIR="$MODULE_DIR/logs"
+mkdir -p "$LOG_DIR"
 
-# Desktops can keep their X credentials and D-Bus address in a per-session
-# directory, so take them from a process already running in the session. Only
-# this user's processes are readable.
-join_desktop() {
-  local env_file entry display found
-  for env_file in /proc/[0-9]*/environ; do
-    display=
-    found=()
-    while IFS= read -r -d '' entry; do
-      case "$entry" in
-        DISPLAY=*)
-          display="$${entry#DISPLAY=}"
-          found+=("$entry")
-          ;;
-        XAUTHORITY=* | WAYLAND_DISPLAY=* | XDG_* | DBUS_SESSION_BUS_ADDRESS=*) found+=("$entry") ;;
-      esac
-    done 2> /dev/null < "$env_file" || continue
-    display="$${display#*:}"
-    if [ -n "$display" ] && [ -S "/tmp/.X11-unix/X$${display%%.*}" ]; then
-      export "$${found[@]}"
-      return 0
-    fi
-  done
-  return 1
-}
-
-# A clone that is still checking files out holds index.lock. The project can be
-# a subdirectory of the repository.
-project_ready() {
-  local git_dir
-  [ -f "$PROJECT_DIR/project.godot" ] || return 1
-  git_dir=$(git -C "$PROJECT_DIR" rev-parse --absolute-git-dir 2> /dev/null) || git_dir="$PROJECT_DIR/.git"
-  [ ! -e "$git_dir/index.lock" ]
-}
-
-editor_running() {
-  local exe
-  for exe in /proc/[0-9]*/exe; do
-    if [ "$(readlink "$exe" 2> /dev/null)" = "$(readlink -f "$GODOT")" ]; then
-      return 0
-    fi
-  done
-  return 1
-}
-
-open_editor() {
-  local deadline=$((SECONDS + WAIT_SECONDS)) started status=0
-  echo "Waiting for a desktop..."
-  until join_desktop; do
-    if [ "$SECONDS" -ge "$deadline" ]; then
-      echo "No desktop started within $WAIT_SECONDS seconds, so the editor was not opened. Add a desktop module, raise open_timeout, or set open_editor = false."
-      return 0
-    fi
-    sleep 1
-  done
-  # The window manager starts just after the session's first process.
-  sleep 3
-
-  local args=(--project-manager)
-  if [ -n "$PROJECT_DIR" ]; then
-    until project_ready || [ "$SECONDS" -ge "$deadline" ]; do
-      sleep 1
-    done
-    if project_ready; then
-      args=(--editor --path "$PROJECT_DIR")
-      cd "$PROJECT_DIR"
-    else
-      echo "No project.godot in $PROJECT_DIR, so the Project Manager is opened instead."
-    fi
+if [ "$${#SERVER_ARGS[@]}" -gt 0 ]; then
+  if command -v python3 > /dev/null; then
+    nohup python3 "$MODULE_DIR/scripts/server.py" "$${SERVER_ARGS[@]}" > "$LOG_DIR/server.log" 2>&1 < /dev/null &
+    echo "Started the server for the dashboard apps. Its log is $LOG_DIR/server.log"
+  else
+    echo "WARNING: python3 was not found. The Godot and Playtest apps need it." >&2
   fi
+fi
 
-  if editor_running; then
-    echo "Godot is already running."
-    return 0
-  fi
-  echo "Opening Godot on display $DISPLAY"
-  started=$SECONDS
-  "$GODOT" "$${args[@]}" "$${EDITOR_ARGS[@]}" || status=$?
-  if [ "$status" -ne 0 ] && [ $((SECONDS - started)) -lt 15 ]; then
-    echo "Godot exited with status $status right after it started. The image may lack OpenGL or Vulkan drivers: on Debian and Ubuntu, install libgl1, libegl1 and mesa-vulkan-drivers."
-  fi
-}
-
-mkdir -p "$(dirname "$LOG")"
-open_editor > "$LOG" 2>&1 < /dev/null &
-echo "The editor opens once the desktop is up. Its log is $LOG"
+if [ "$ARG_EDITOR" != none ]; then
+  GODOT_DESKTOP_WAIT="$ARG_OPEN_TIMEOUT" nohup "$MODULE_DIR/bin/godot-desktop" > "$LOG_DIR/editor.log" 2>&1 < /dev/null &
+  echo "The editor starts once it can. Its log is $LOG_DIR/editor.log"
+fi

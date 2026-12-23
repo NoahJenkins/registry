@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# godot-check: compile every GDScript file of a project and print the errors.
+# Installed by the coder-labs/godot module.
+#
+# Godot's own options do not cover this: --import does not report broken
+# scripts, and --check-only rejects every script that uses an autoload.
+set -euo pipefail
+
+PROJECT_DIR=$(echo -n '${ARG_PROJECT_DIR}' | base64 -d)
+PROJECT_DIR="$${PROJECT_DIR/#\~\//$HOME/}"
+MODULE_DIR="$HOME/.coder-modules/coder-labs/godot"
+GODOT="$MODULE_DIR/bin/godot"
+
+die() {
+  echo "godot-check: $*" >&2
+  exit 1
+}
+
+case "$${1:-}" in
+  -h | --help)
+    echo "Usage: godot-check [PROJECT_DIR]"
+    echo
+    echo "Import a Godot project and compile its GDScript files, except those in addons/."
+    echo "The project defaults to $${PROJECT_DIR:-the current directory}."
+    exit 0
+    ;;
+  -*) die "unknown option $1" ;;
+  ?*) PROJECT_DIR="$1" ;;
+esac
+PROJECT_DIR=$(cd "$${PROJECT_DIR:-.}" 2> /dev/null && pwd) || die "the project directory does not exist."
+[ -f "$PROJECT_DIR/project.godot" ] || die "no project.godot in $PROJECT_DIR."
+
+# Importing first registers new class_name scripts and assets.
+if ! output=$("$GODOT" --headless --path "$PROJECT_DIR" --import 2>&1); then
+  tail -n 20 <<< "$output" >&2
+  die "the import failed."
+fi
+
+# The scene prints a last line when it is done, because the project's autoloads
+# run too, and can quit before it.
+output=$("$GODOT" --headless --path "$PROJECT_DIR" "$MODULE_DIR/scripts/check.tscn" 2>&1) || true
+checked=$(sed -n 's/^GODOT-CHECK done //p' <<< "$output")
+if [ -z "$checked" ]; then
+  tail -n 20 <<< "$output" >&2
+  die "the project stopped before its scripts were checked."
+fi
+broken=$(sed -n 's/^GODOT-CHECK broken //p' <<< "$output")
+if [ -n "$broken" ]; then
+  grep -A 1 'SCRIPT ERROR' <<< "$output" | grep -v '^--$' >&2 || true
+  printf 'Broken scripts:\n%s\n' "$broken" >&2
+  exit 1
+fi
+echo "All $checked scripts compile."

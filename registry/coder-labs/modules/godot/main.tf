@@ -15,9 +15,9 @@ variable "agent_id" {
 }
 
 variable "icon" {
-  description = "The icon to use for the module's scripts."
+  description = "The icon of the module's scripts and of the Godot app."
   type        = string
-  default     = "/icon/godot.svg"
+  default     = "https://cdn.simpleicons.org/godotengine/478CBF"
 }
 
 variable "install_godot" {
@@ -43,10 +43,15 @@ variable "dotnet" {
   default     = false
 }
 
-variable "install_export_templates" {
-  description = "Whether to install Godot's export templates, which exporting a project requires. This is a download of more than 1 GB."
-  type        = bool
-  default     = false
+variable "export_platforms" {
+  description = "Platforms to install Godot's export templates for, which exporting a project requires: web, linux, windows, macos, android, ios, or visionos. Godot publishes them as one download of more than 1 GB, of which only these platforms are kept."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for p in var.export_platforms : contains(["web", "linux", "windows", "macos", "android", "ios", "visionos"], p)])
+    error_message = "export_platforms can contain web, linux, windows, macos, android, ios, and visionos."
+  }
 }
 
 variable "release_url" {
@@ -60,10 +65,26 @@ variable "release_url" {
   }
 }
 
-variable "open_editor" {
-  description = "Whether to open the Godot editor on the workspace's desktop when the workspace starts. Set to false for workspaces without a desktop."
-  type        = bool
-  default     = true
+variable "editor" {
+  description = "How to run the Godot editor when the workspace starts. 'desktop' opens it on the workspace's desktop. 'headless' runs it without a window, to serve GDScript completion and debugging to other editors. 'none' does not run it."
+  type        = string
+  default     = "desktop"
+
+  validation {
+    condition     = contains(["desktop", "headless", "none"], var.editor)
+    error_message = "editor must be one of 'desktop', 'headless', or 'none'."
+  }
+}
+
+variable "desktop_app" {
+  description = "The slug of the coder_app that shows the workspace's desktop: 'selkies' for the Selkies module, 'kasm-vnc' for KasmVNC. When set, a Godot button on the dashboard opens the editor, if it is closed, and goes to that app. Requires python3."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.desktop_app == null || can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?$", var.desktop_app))
+    error_message = "desktop_app must be an app slug such as 'selkies'."
+  }
 }
 
 variable "project_dir" {
@@ -94,6 +115,82 @@ variable "editor_args" {
   default     = []
 }
 
+variable "editor_settings" {
+  description = "Godot editor settings, as a map of setting names to strings, numbers, or booleans, for example { \"interface/theme/color_preset\" = \"Light\" }. Each value is applied once, and again when it changes here, so users can change it in the editor."
+  type        = any
+  default     = {}
+
+  validation {
+    condition = can(keys(var.editor_settings)) && alltrue([
+      for name, value in var.editor_settings : can(regex("^[A-Za-z0-9_./-]+$", name)) && can(tostring(value)) && value != null
+    ])
+    error_message = "editor_settings must map setting names to strings, numbers, or booleans."
+  }
+}
+
+variable "playtest" {
+  description = "Whether to add a Playtest app that serves the game in the browser, and a button that publishes a new build to it. Installs the web export templates. Requires python3 and a wildcard access URL."
+  type        = bool
+  default     = false
+}
+
+variable "playtest_share" {
+  description = "Who can play the build in the Playtest app: 'owner', 'authenticated', or 'public'."
+  type        = string
+  default     = "owner"
+
+  validation {
+    condition     = contains(["owner", "authenticated", "public"], var.playtest_share)
+    error_message = "playtest_share must be one of 'owner', 'authenticated', or 'public'."
+  }
+}
+
+variable "agent_skill" {
+  description = "Whether to install a skill that teaches AI agents in the workspace (Coder Agents, Claude Code, Codex, and others) to check, run, and export Godot projects."
+  type        = bool
+  default     = true
+}
+
+variable "launcher_port" {
+  description = "The loopback port behind the Godot button."
+  type        = number
+  default     = 6015
+
+  validation {
+    condition     = var.launcher_port >= 1 && var.launcher_port <= 65535 && floor(var.launcher_port) == var.launcher_port
+    error_message = "launcher_port must be a whole number between 1 and 65535."
+  }
+}
+
+variable "playtest_port" {
+  description = "The loopback port behind the Playtest app."
+  type        = number
+  default     = 6016
+
+  validation {
+    condition     = var.playtest_port >= 1 && var.playtest_port <= 65535 && floor(var.playtest_port) == var.playtest_port
+    error_message = "playtest_port must be a whole number between 1 and 65535."
+  }
+}
+
+variable "subdomain" {
+  description = "Whether the Godot button uses a subdomain. Set it to the same value as the desktop module's."
+  type        = bool
+  default     = true
+}
+
+variable "order" {
+  description = "The order determines the position of the module's apps in the UI presentation. The lowest order is shown first and apps with equal order are sorted by name (ascending order)."
+  type        = number
+  default     = null
+}
+
+variable "group" {
+  description = "The name of a group that the module's apps belong to."
+  type        = string
+  default     = null
+}
+
 variable "pre_install_script" {
   description = "Custom script to run before Godot is installed, for example to install graphics libraries."
   type        = string
@@ -108,19 +205,53 @@ variable "post_install_script" {
 
 locals {
   module_directory = "$HOME/.coder-modules/coder-labs/godot"
+  playtest_slug    = "playtest"
+  project_dir      = base64encode(var.project_dir != null ? trimsuffix(var.project_dir, "/") : "")
+  has_launcher     = var.desktop_app != null && var.editor == "desktop"
+  export_platforms = distinct(concat(var.export_platforms, var.playtest ? ["web"] : []))
+
+  desktop_script = templatefile("${path.module}/scripts/godot-desktop.sh.tftpl", {
+    ARG_EDITOR      = var.editor
+    ARG_PROJECT_DIR = local.project_dir
+    ARG_EDITOR_ARGS = join(" ", [for arg in var.editor_args : base64encode(arg)])
+  })
+
+  check_script = templatefile("${path.module}/scripts/godot-check.sh.tftpl", {
+    ARG_PROJECT_DIR = local.project_dir
+  })
+
+  playtest_script = templatefile("${path.module}/scripts/godot-playtest.sh.tftpl", {
+    ARG_PROJECT_DIR   = local.project_dir
+    ARG_PLAYTEST_SLUG = local.playtest_slug
+  })
 
   install_script = templatefile("${path.module}/scripts/install.sh.tftpl", {
-    ARG_INSTALL_GODOT            = tostring(var.install_godot)
-    ARG_VERSION                  = var.godot_version
-    ARG_DOTNET                   = tostring(var.dotnet)
-    ARG_INSTALL_EXPORT_TEMPLATES = tostring(var.install_export_templates)
-    ARG_RELEASE_URL              = var.release_url
+    ARG_INSTALL_GODOT    = tostring(var.install_godot)
+    ARG_VERSION          = var.godot_version
+    ARG_DOTNET           = tostring(var.dotnet)
+    ARG_EXPORT_PLATFORMS = join(" ", local.export_platforms)
+    ARG_RELEASE_URL      = var.release_url
+    ARG_PLAYTEST         = tostring(var.playtest)
+    ARG_AGENT_SKILL      = tostring(var.agent_skill)
+    # Strings, numbers, and booleans are written the same way in JSON as in
+    # Godot's resource files.
+    ARG_EDITOR_SETTINGS = base64encode(join("\n", [for name, value in var.editor_settings : "${name} = ${jsonencode(value)}"]))
+    ARG_DESKTOP_SCRIPT  = base64encode(local.desktop_script)
+    ARG_CHECK_SCRIPT    = base64encode(local.check_script)
+    ARG_CHECK_GD        = filebase64("${path.module}/scripts/check.gd")
+    ARG_CHECK_SCENE     = filebase64("${path.module}/scripts/check.tscn")
+    ARG_PLAYTEST_SCRIPT = base64encode(local.playtest_script)
+    ARG_SERVER          = filebase64("${path.module}/scripts/server.py")
+    ARG_SKILL           = filebase64("${path.module}/scripts/SKILL.md")
   })
 
   start_script = templatefile("${path.module}/scripts/start.sh.tftpl", {
-    ARG_PROJECT_DIR  = base64encode(var.project_dir != null ? trimsuffix(var.project_dir, "/") : "")
+    ARG_EDITOR       = var.editor
     ARG_OPEN_TIMEOUT = tostring(var.open_timeout)
-    ARG_EDITOR_ARGS  = join(" ", [for arg in var.editor_args : base64encode(arg)])
+    ARG_SERVER_ARGS = join(" ", concat(
+      local.has_launcher ? ["--launcher-port", tostring(var.launcher_port), "--desktop-app", var.desktop_app] : [],
+      var.playtest ? ["--playtest-port", tostring(var.playtest_port)] : [],
+    ))
   })
 }
 
@@ -135,7 +266,59 @@ module "coder_utils" {
   pre_install_script  = var.pre_install_script
   install_script      = local.install_script
   post_install_script = var.post_install_script
-  start_script        = var.open_editor ? local.start_script : null
+  start_script        = var.editor != "none" || var.playtest ? local.start_script : null
+}
+
+resource "coder_app" "godot" {
+  count        = local.has_launcher ? 1 : 0
+  agent_id     = var.agent_id
+  slug         = "godot"
+  display_name = "Godot"
+  icon         = var.icon
+  url          = "http://localhost:${var.launcher_port}"
+  subdomain    = var.subdomain
+  share        = "owner"
+  order        = var.order
+  group        = var.group
+
+  healthcheck {
+    url       = "http://localhost:${var.launcher_port}/healthz"
+    interval  = 5
+    threshold = 120
+  }
+}
+
+# The game is arbitrary code, so it always gets an origin of its own rather
+# than a path on the dashboard's.
+resource "coder_app" "playtest" {
+  count        = var.playtest ? 1 : 0
+  agent_id     = var.agent_id
+  slug         = local.playtest_slug
+  display_name = "Playtest"
+  icon         = "/emojis/1f3ae.png"
+  url          = "http://localhost:${var.playtest_port}"
+  subdomain    = true
+  share        = var.playtest_share
+  order        = var.order
+  group        = var.group
+
+  healthcheck {
+    url       = "http://localhost:${var.playtest_port}/healthz"
+    interval  = 5
+    threshold = 120
+  }
+}
+
+resource "coder_app" "publish_playtest" {
+  count        = var.playtest ? 1 : 0
+  agent_id     = var.agent_id
+  slug         = "publish-playtest"
+  display_name = "Publish Playtest"
+  icon         = "/emojis/1f680.png"
+  command      = "bash -c '\"$HOME/.coder-modules/coder-labs/godot/bin/godot-playtest\"; read -r -p \"Press Enter to close.\"'"
+  share        = "owner"
+  order        = var.order
+  group        = var.group
 }
 
 output "scripts" {

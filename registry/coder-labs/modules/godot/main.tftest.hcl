@@ -11,7 +11,7 @@ run "defaults" {
   }
 
   assert {
-    condition     = strcontains(local.install_script, "ARG_INSTALL_EXPORT_TEMPLATES='false'")
+    condition     = strcontains(local.install_script, "ARG_EXPORT_PLATFORMS=''")
     error_message = "the export templates are a large download, so they should be opt-in"
   }
 
@@ -19,20 +19,113 @@ run "defaults" {
     condition     = output.scripts == ["coder-labs-godot-install_script", "coder-labs-godot-start_script"]
     error_message = "the editor should open after the install script by default"
   }
+
+  assert {
+    condition     = length(coder_app.godot) + length(coder_app.playtest) + length(coder_app.publish_playtest) == 0
+    error_message = "the module should not guess the desktop app or add a playtest by default"
+  }
 }
 
-run "headless" {
+run "without_editor" {
   command = plan
 
   variables {
-    agent_id    = "test-agent"
-    open_editor = false
+    agent_id = "test-agent"
+    editor   = "none"
   }
 
   assert {
     condition     = output.scripts == ["coder-labs-godot-install_script"]
-    error_message = "open_editor = false should not create a start script"
+    error_message = "editor = none should not create a start script"
   }
+}
+
+run "launcher" {
+  command = plan
+
+  variables {
+    agent_id    = "test-agent"
+    desktop_app = "selkies"
+  }
+
+  assert {
+    condition     = coder_app.godot[0].url == "http://localhost:6015" && coder_app.godot[0].share == "owner"
+    error_message = "the Godot button starts a process, so only the owner should have it"
+  }
+
+  assert {
+    condition     = strcontains(local.start_script, "SERVER_ARGS=(--launcher-port 6015 --desktop-app selkies)")
+    error_message = "the server should redirect to the desktop app"
+  }
+}
+
+run "launcher_needs_a_desktop_editor" {
+  command = plan
+
+  variables {
+    agent_id    = "test-agent"
+    desktop_app = "selkies"
+    editor      = "headless"
+  }
+
+  assert {
+    condition     = length(coder_app.godot) == 0
+    error_message = "there is no editor window to open in headless mode"
+  }
+}
+
+run "playtest" {
+  command = plan
+
+  variables {
+    agent_id         = "test-agent"
+    editor           = "none"
+    export_platforms = ["linux"]
+    playtest         = true
+    playtest_share   = "authenticated"
+  }
+
+  assert {
+    condition     = coder_app.playtest[0].share == "authenticated" && coder_app.playtest[0].subdomain
+    error_message = "the Playtest app should be shareable, on its own origin"
+  }
+
+  assert {
+    condition     = coder_app.publish_playtest[0].share == "owner"
+    error_message = "sharing the game should not share the button that publishes it"
+  }
+
+  assert {
+    condition     = strcontains(local.install_script, "ARG_EXPORT_PLATFORMS='linux web'")
+    error_message = "a playtest needs the web export templates"
+  }
+
+  assert {
+    condition     = strcontains(local.start_script, "SERVER_ARGS=(--playtest-port 6016)")
+    error_message = "the Playtest app needs its server even without an editor"
+  }
+}
+
+run "rejects_nested_editor_settings" {
+  command = plan
+
+  variables {
+    agent_id        = "test-agent"
+    editor_settings = { "interface/theme" = { color_preset = "Light" } }
+  }
+
+  expect_failures = [var.editor_settings]
+}
+
+run "rejects_unknown_export_platform" {
+  command = plan
+
+  variables {
+    agent_id         = "test-agent"
+    export_platforms = ["switch"]
+  }
+
+  expect_failures = [var.export_platforms]
 }
 
 run "accepts_patch_and_prerelease_versions" {

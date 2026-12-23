@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# godot-desktop: run Godot on the workspace's desktop from any shell.
+# Without arguments it opens the editor, unless it is already open.
+# Installed by the coder-labs/godot module.
+set -euo pipefail
+
+EDITOR_MODE='${ARG_EDITOR}'
+# Only the module's start script waits for a desktop and a project to appear.
+WAIT_SECONDS="$${GODOT_DESKTOP_WAIT:-0}"
+PROJECT_DIR=$(echo -n '${ARG_PROJECT_DIR}' | base64 -d)
+PROJECT_DIR="$${PROJECT_DIR/#\~\//$HOME/}"
+EDITOR_ARGS=()
+for arg in ${ARG_EDITOR_ARGS}; do
+  EDITOR_ARGS+=("$(echo -n "$arg" | base64 -d)")
+done
+
+MODULE_DIR="$HOME/.coder-modules/coder-labs/godot"
+GODOT="$MODULE_DIR/bin/godot"
+
+# Desktops can keep their X credentials, D-Bus, sound, and gamepad sockets in a
+# per-session directory, and choose the GPU, all through the environment. Take
+# it from a process already running in the session, so that Godot runs as if it
+# was started there. Only this user's processes are readable.
+join_desktop() {
+  local env_file entry display found
+  for env_file in /proc/[0-9]*/environ; do
+    display=
+    found=()
+    while IFS= read -r -d '' entry; do
+      [[ "$entry" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+      case "$entry" in
+        PATH=* | HOME=* | PWD=* | OLDPWD=* | SHLVL=* | _=* | CODER_* | GODOT_DESKTOP_WAIT=*) continue ;;
+        DISPLAY=*) display="$${entry#DISPLAY=}" ;;
+      esac
+      found+=("$entry")
+    done 2> /dev/null < "$env_file" || continue
+    display="$${display#*:}"
+    if [ -n "$display" ] && [ -S "/tmp/.X11-unix/X$${display%%.*}" ]; then
+      # The image can set these for a session of its own, which is not running.
+      unset "$${!XDG_@}" "$${!DBUS_@}" "$${!PULSE_@}" "$${!PIPEWIRE_@}" XAUTHORITY WAYLAND_DISPLAY
+      export "$${found[@]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# A clone that is still checking files out holds index.lock. The project can be
+# a subdirectory of the repository.
+project_ready() {
+  local git_dir
+  [ -f "$PROJECT_DIR/project.godot" ] || return 1
+  git_dir=$(git -C "$PROJECT_DIR" rev-parse --absolute-git-dir 2> /dev/null) || git_dir="$PROJECT_DIR/.git"
+  [ ! -e "$git_dir/index.lock" ]
+}
+
+wait_for_project() {
+  [ -n "$PROJECT_DIR" ] || return 1
+  until project_ready; do
+    if [ "$SECONDS" -ge "$WAIT_SECONDS" ]; then
+      echo "No project.godot appeared in $PROJECT_DIR within $WAIT_SECONDS seconds. Raise open_timeout if the clone needs longer."
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+# Games, exports, and language servers run the same binary as the editor, so
+# look at the arguments too. The Project Manager replaces itself with a new
+# editor process, which this finds and the lock below does not.
+editor_running() {
+  local proc arg editor headless
+  for proc in /proc/[0-9]*; do
+    [ "$(readlink "$proc/exe" 2> /dev/null)" = "$(readlink -f "$GODOT")" ] || continue
+    editor=false
+    headless=false
+    while IFS= read -r -d '' arg; do
+      case "$arg" in
+        --editor | -e | --project-manager | -p) editor=true ;;
+        --headless) headless=true ;;
+      esac
+    done 2> /dev/null < "$proc/cmdline" || true
+    if [ "$editor" = true ] && [ "$headless" = false ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+run_editor() {
+  local started=$SECONDS status=0
+  "$GODOT" "$@" "$${EDITOR_ARGS[@]}" 9>&- || status=$?
+  if [ "$status" -ne 0 ] && [ $((SECONDS - started)) -lt 15 ] && [ "$EDITOR_MODE" != headless ]; then
+    echo "Godot exited with status $status right after it started. The image may lack OpenGL or Vulkan drivers: on Debian and Ubuntu, install libgl1, libegl1 and mesa-vulkan-drivers."
+  fi
+  return "$status"
+}
+
+# The headless editor serves GDScript completion (port 6005) and debugging
+# (port 6006) to other editors. The desktop editor serves the same ports.
+open_headless_editor() {
+  if [ -z "$PROJECT_DIR" ]; then
+    echo "The headless editor needs project_dir."
+    return 1
+  fi
+  echo "Waiting for the project..."
+  wait_for_project || return 0
+  cd "$PROJECT_DIR"
+  echo "Starting the headless editor for $PROJECT_DIR"
+  run_editor --headless --editor --path "$PROJECT_DIR"
+}
+
+open_desktop_editor() {
+  echo "Waiting for a desktop..."
+  until join_desktop; do
+    if [ "$SECONDS" -ge "$WAIT_SECONDS" ]; then
+      echo "No desktop started within $WAIT_SECONDS seconds, so the editor was not opened. Add a desktop module, raise open_timeout, or set editor to \"headless\" or \"none\"."
+      return 0
+    fi
+    sleep 1
+  done
+  if editor_running; then
+    echo "The editor is already open."
+    return 0
+  fi
+  # The window manager starts just after the session's first process.
+  if [ "$WAIT_SECONDS" -gt 0 ]; then
+    sleep 3
+  fi
+
+  local args=(--project-manager)
+  if wait_for_project; then
+    args=(--editor --path "$PROJECT_DIR")
+    cd "$PROJECT_DIR"
+  fi
+  echo "Opening Godot on display $DISPLAY"
+  run_editor "$${args[@]}"
+}
+
+if [ $# -gt 0 ]; then
+  join_desktop || {
+    echo "godot-desktop: no desktop is running in this workspace." >&2
+    exit 1
+  }
+  exec "$GODOT" "$@"
+fi
+
+# Held until the editor closes, so that opening it twice in a row does not
+# start a second one while the first is still waiting for the desktop.
+if command -v flock > /dev/null; then
+  exec 9> "$MODULE_DIR/editor.lock"
+  if ! flock -n 9; then
+    echo "The editor is already open or about to open."
+    exit 0
+  fi
+fi
+
+if [ "$EDITOR_MODE" = headless ]; then
+  open_headless_editor
+else
+  open_desktop_editor
+fi
