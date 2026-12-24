@@ -79,11 +79,13 @@ const buildSkillsArchive = [
 ].join("\n");
 
 const setup = async (vars: Record<string, string> = {}) => {
-  const state = await runTerraformApply(moduleDir, {
-    agent_id: "foo",
-    workdir: projectDir,
-    ...vars,
-  });
+  // Newer coder providers fail without a template version, for example when
+  // the tests run in a Coder workspace.
+  const state = await runTerraformApply(
+    moduleDir,
+    { agent_id: "foo", workdir: projectDir, ...vars },
+    { CODER_WORKSPACE_TEMPLATE_VERSION: "v1" },
+  );
   const scripts = scriptsByName(state);
   const id = await runContainer("codercom/enterprise-node:latest");
   cleanups.push(() => removeContainer(id));
@@ -116,12 +118,36 @@ const run = (id: string, command: string, env: Record<string, string> = {}) =>
     ),
   );
 
+// The install script carries the launcher and the other scripts, so it is
+// over Linux's 128 KB limit for one argument: write it in pieces.
+const writeLargeExecutable = async (
+  id: string,
+  filePath: string,
+  content: string,
+) => {
+  const encoded = Buffer.from(content).toString("base64");
+  await execContainer(id, ["rm", "-f", `${filePath}.b64`]);
+  for (let i = 0; i < encoded.length; i += 60000) {
+    await execContainer(id, [
+      "sh",
+      "-c",
+      `printf '%s' '${encoded.slice(i, i + 60000)}' >> '${filePath}.b64'`,
+    ]);
+  }
+  const resp = await execContainer(id, [
+    "sh",
+    "-c",
+    `base64 -d '${filePath}.b64' > '${filePath}' && chmod +x '${filePath}' && rm '${filePath}.b64'`,
+  ]);
+  expect(resp.exitCode).toBe(0);
+};
+
 const install = async (id: string, scripts: Record<string, string>) => {
-  await writeExecutable({
-    containerId: id,
-    filePath: "/tmp/install.sh",
-    content: scripts["Expo: Install Script"],
-  });
+  await writeLargeExecutable(
+    id,
+    "/tmp/install.sh",
+    scripts["Expo: Install Script"],
+  );
   const resp = await run(id, "/tmp/install.sh");
   if (resp.exitCode !== 0) {
     console.log(resp.stdout, resp.stderr);
@@ -156,7 +182,8 @@ const startFakeMetro = async (id: string, origin: string, port = 8081) => {
 const launcherState = `${home}/.coder-modules/coder-labs/expo/simulators/ios.json`;
 
 // Installs the module with an eas stub and runs the simulator launcher with a
-// fake Metro. The stub keeps a file per live session in /tmp/live. Like eas,
+// fake Metro. The stub keeps a file per live session in /tmp/live, with the
+// session's tags, and lists only sessions with every tag asked for. Like eas,
 // its start stops the session it created on SIGINT, after a second of cleanup,
 // and exits at once on a second SIGINT. Files in /tmp make it fail: start-delay
 // makes a start wait for SIGINT, start-fails creates a session and then fails
@@ -166,24 +193,34 @@ const startLauncher = async (
   id: string,
   scripts: Record<string, string>,
   live: string[] = [],
+  launcherEnv = "PLATFORMS=ios",
 ) => {
   await install(id, scripts);
+  // Sessions in `live` were left by the launcher, so they have its tags.
   await execContainer(id, [
     "bash",
     "-c",
-    `mkdir -p ${projectDir} /tmp/live && echo '{}' > ${projectDir}/package.json && cd /tmp/live && touch ${live.join(" ")} /dev/null`,
+    `mkdir -p ${projectDir} /tmp/live && echo '{}' > ${projectDir}/package.json && cd /tmp/live && for s in ${live.join(" ")}; do printf 'coder\\ncoder-workspace-ws-1-main\\ncoder-launcher\\n' > "$s"; done`,
   ]);
   await writeExecutable({
     containerId: id,
     filePath: `${home}/.coder-modules/coder-labs/expo/npm-global/bin/eas`,
     content: `#!/usr/bin/env bash
 echo "$*" >> /tmp/eas-calls
+tags=()
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--tag" ] && tags+=("$arg")
+  prev="$arg"
+done
 case "$1" in
   simulator:start)
     n=$(( $(cat /tmp/start-count 2> /dev/null || echo 0) + 1 ))
     echo "$n" > /tmp/start-count
     id="sess-$n"
-    touch "/tmp/live/$id"
+    printf '%s\\n' "\${tags[@]}" > "/tmp/live/$id"
+    # Like eas, a start writes the session's connection to the project.
+    printf "EAS_SIMULATOR_SESSION_ID='%s'\\nAGENT_DEVICE_DAEMON_BASE_URL='https://daemon.example.com/%s'\\n" "$id" "$id" > .env.eas-simulator
     if [ -e /tmp/start-fails ]; then echo "lost response" >&2; exit 1; fi
     if [ -e /tmp/start-delay ]; then
       signals=0
@@ -205,7 +242,14 @@ case "$1" in
     fi
     rm -f "/tmp/live/$3" ;;
   simulator:list)
-    printf '{"sessions":[%s]}' "$(ls /tmp/live | sed 's/.*/{"id":"&"}/' | paste -sd,)" ;;
+    ids=()
+    for f in /tmp/live/*; do
+      [ -e "$f" ] || continue
+      ok=1
+      for t in "\${tags[@]}"; do grep -qxF "$t" "$f" || ok=0; done
+      [ "$ok" = 1 ] && ids+=("$(basename "$f")")
+    done
+    printf '{"sessions":[%s]}' "$(printf '%s\\n' "\${ids[@]}" | sed '/^$/d; s/.*/{"id":"&"}/' | paste -sd,)" ;;
 esac
 `,
   });
@@ -219,7 +263,7 @@ esac
   // allows a timeout of 2 minutes or more.
   await run(
     id,
-    `LAUNCHER_PORT=19080 PROJECT_DIR=${projectDir} MODULE_DIR=${home}/.coder-modules/coder-labs/expo PLATFORMS=ios UNVIEWED_TIMEOUT_MINUTES=0.05 MONITOR_INTERVAL_SECONDS=1 setsid nohup node ${home}/.coder-modules/coder-labs/expo/simulator-launcher.js > /tmp/launcher.log 2>&1 &`,
+    `LAUNCHER_PORT=19080 PROJECT_DIR=${projectDir} MODULE_DIR=${home}/.coder-modules/coder-labs/expo ${launcherEnv} UNVIEWED_TIMEOUT_MINUTES=0.05 MONITOR_INTERVAL_SECONDS=1 setsid nohup node ${home}/.coder-modules/coder-labs/expo/simulator-launcher.js > /tmp/launcher.log 2>&1 &`,
     env,
   );
   // curl is stubbed in these containers, so requests go through Node.
@@ -294,29 +338,40 @@ describe("expo", () => {
 
     const npmCalls = await readFileContainer(id, "/tmp/npm-calls");
     expect(npmCalls).toContain(
-      `install --global --no-fund --no-audit --prefix ${home}/.coder-modules/coder-labs/expo/npm-global eas-cli@latest`,
+      `install --global --no-fund --no-audit --prefix ${home}/.coder-modules/coder-labs/expo/npm-global eas-cli@28.5.0`,
     );
     const curlCalls = await readFileContainer(id, "/tmp/curl-calls");
     expect(curlCalls.trim()).toBe(
-      "-fsSL https://codeload.github.com/expo/skills/tar.gz/main",
+      "-fsSL https://codeload.github.com/expo/skills/tar.gz/759923e0f388dbdab41d014a47fbf87a74bf6621",
     );
 
     const links = await run(
       id,
       `readlink ${scriptBinDir}/coder-expo ${scriptBinDir}/eas`,
     );
+    // eas on PATH is the wrapper, which runs the pinned eas-cli.
     expect(links.stdout.trim().split("\n")).toEqual([
       helper,
-      `${home}/.coder-modules/coder-labs/expo/npm-global/bin/eas`,
+      `${home}/.coder-modules/coder-labs/expo/bin/eas`,
     ]);
+    const version = await run(id, `${scriptBinDir}/eas --version`);
+    expect(version.stdout.trim()).toBe("eas-cli/0.0.0-test");
 
+    // Every skill in the archive, plus the coder-expo skill.
+    expect(log).toContain("Installed 2 Expo skills.");
     for (const dir of [".coder/skills", ".claude/skills", ".agents/skills"]) {
       const skill = await run(
         id,
-        `test -f ${home}/${dir}/eas-simulator/SKILL.md && test -f ${home}/${dir}/eas-simulator/references/commands.md && test ! -L ${home}/${dir}/eas-simulator`,
+        `test -f ${home}/${dir}/eas-simulator/SKILL.md && test -f ${home}/${dir}/eas-simulator/references/commands.md && test ! -L ${home}/${dir}/eas-simulator && grep -q 'name: coder-expo' ${home}/${dir}/coder-expo/SKILL.md`,
       );
       expect(skill.exitCode).toBe(0);
     }
+
+    // The session token file stays out of every repository.
+    const global = await readFileContainer(id, `${home}/.config/git/ignore`);
+    expect(global.trim()).toBe(".env.eas-simulator");
+    expect(log).toContain("EXPO_TOKEN is not set.");
+    expect(log).toContain("coder secret create expo-token --env EXPO_TOKEN");
 
     const exclude = await readFileContainer(
       id,
@@ -362,7 +417,7 @@ describe("expo", () => {
     });
     const log = await install(id, scripts);
     expect(log).toContain(
-      "WARNING: skill 'not-a-skill' was not found in https://codeload.github.com/expo/skills/tar.gz/main",
+      "WARNING: skill 'not-a-skill' was not found in https://codeload.github.com/expo/skills/tar.gz/759923e0f388dbdab41d014a47fbf87a74bf6621",
     );
   });
 
@@ -454,7 +509,7 @@ echo "pwd=$PWD args=$* proxy=$EXPO_PACKAGER_PROXY_URL" > /tmp/npx-call
     ).toEqual(["secrets.txt", ".env.eas-simulator", ""]);
   });
 
-  test("connect-starts-metro-or-shows-qr-and-log", async () => {
+  test("connect-starts-metro-in-the-background-and-shows-qr", async () => {
     const { id, scripts } = await setup();
     await install(id, scripts);
     const env = { VSCODE_PROXY_URI: proxyURI };
@@ -472,29 +527,26 @@ echo "pwd=$PWD args=$* proxy=$EXPO_PACKAGER_PROXY_URL" > /tmp/npx-call
         `echo 'exports.toQR = () => Uint8Array.from([1,0,1,0,1,0,1,0,1]);' > node_modules/toqr/index.js`,
       ].join(" && "),
     ]);
+    // npx stub: records the call, then serves like Metro on the Coder app URL.
     await writeExecutable({
       containerId: id,
       filePath: "/usr/local/bin/npx",
       content: `#!/usr/bin/env bash
 echo "args=$*" > /tmp/npx-call
+echo "iOS Bundled"
+exec node -e 'require("http").createServer((req, res) => {
+  if (req.url === "/status") return res.end("packager-status:running");
+  res.setHeader("content-type", "application/json");
+  res.end(JSON.stringify({ launchAsset: { url: "${appURL}/index.bundle?platform=ios" } }));
+}).listen(8081)'
 `,
     });
 
-    // Without Metro, connect runs it in the foreground.
-    const started = await run(id, `${helper} connect`, env);
-    expect(started.exitCode).toBe(0);
-    expect(started.stdout).toContain("Metro is not running");
-    const call = await readFileContainer(id, "/tmp/npx-call");
-    expect(call.trim()).toBe("args=expo start --port 8081");
-
-    // With Metro running, connect shows the QR code and follows the log.
-    await startFakeMetro(id, appURL);
-    await run(
-      id,
-      `mkdir -p ${home}/.coder-modules/coder-labs/expo/logs && echo "iOS Bundled" > ${home}/.coder-modules/coder-labs/expo/logs/metro.log`,
-    );
-    const shown = await run(id, `timeout 5 ${helper} connect`, env);
+    // Without Metro, connect starts it in the background, then shows the QR
+    // code and follows the log until the terminal closes.
+    const shown = await run(id, `timeout 10 ${helper} connect`, env);
     expect(shown.exitCode).toBe(124);
+    expect(shown.stdout).toContain("Starting it in the background");
     expect(shown.stdout).toContain(
       [
         "▄▄▄▄▄",
@@ -504,6 +556,11 @@ echo "args=$*" > /tmp/npx-call
       ].join("\n"),
     );
     expect(shown.stdout).toContain("iOS Bundled");
+    const call = await readFileContainer(id, "/tmp/npx-call");
+    expect(call.trim()).toBe("args=expo start --port 8081");
+
+    // Closing the terminal leaves Metro running.
+    expect((await run(id, `${helper} status`)).exitCode).toBe(0);
   });
 
   test("simulator-launcher-starts-a-session-for-a-reachable-metro", async () => {
@@ -536,7 +593,7 @@ fi
     });
     expect((await run(id, "/tmp/start.sh")).exitCode).toBe(0);
 
-    const origin = "https://ios-simulator--main--ws--alice.apps.example.com";
+    const origin = "https://ios--main--ws--alice.apps.example.com";
     // curl is stubbed in these containers, so requests go through Node.
     const request = (path: string, init: RequestInit = {}) =>
       run(
@@ -569,10 +626,25 @@ fi
       "expected application/json",
     );
 
+    // Expo embeds the preview only in https pages, so an http page explains.
+    await request("/api/start?platform=ios", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ origin: "http://ios--ws--alice.example.com" }),
+    });
+    const insecure = await waitForSession("error");
+    expect(insecure.error).toContain("HTTPS wildcard access URL");
+
     // Without Metro, the page explains instead of spending simulator minutes.
     await post("start");
-    const failed = await waitForSession("error");
-    expect(failed.error).toContain("Metro is not running");
+    for (let i = 0; i < 50; i++) {
+      const resp = await request("/api/session?platform=ios");
+      if (resp.stdout.includes("Metro is not running")) break;
+      await Bun.sleep(200);
+    }
+    expect((await request("/api/session?platform=ios")).stdout).toContain(
+      "Metro is not running",
+    );
 
     await startFakeMetro(id, "http://127.0.0.1:8081");
     await post("start");
@@ -595,14 +667,14 @@ fi
     // On startup, the launcher stops sessions of this agent it does not track.
     await launcher.waitForCall("simulator:stop --id orphan-1");
     expect(await launcher.calls()).toContain(
-      "simulator:list --json --limit 50 --tag coder-workspace-ws-1-main",
+      "simulator:list --json --limit 50 --tag coder-workspace-ws-1-main --tag coder-launcher",
     );
 
     // A session that no page asks about is stopped.
     await launcher.post("start");
     await launcher.waitForCall("simulator:start");
     expect(await launcher.calls()).toContain(
-      "--tag coder --tag coder-workspace-ws-1-main",
+      "--tag coder --tag coder-workspace-ws-1-main --tag coder-launcher",
     );
     await launcher.waitForCall("simulator:stop --id sess-1");
     expect(await launcher.session()).toMatchObject({
@@ -612,7 +684,10 @@ fi
 
     // When the launcher cannot stop its sessions as the workspace stops,
     // stop-all stops the tracked and untracked ones itself.
-    await run(id, "touch /tmp/stop-fails-in-launcher /tmp/live/orphan-2");
+    await run(
+      id,
+      "touch /tmp/stop-fails-in-launcher && printf 'coder-workspace-ws-1-main\\ncoder-launcher\\n' > /tmp/live/orphan-2",
+    );
     await launcher.post("start");
     await launcher.waitForSession("ready");
     expect((await launcher.stopWorkspace()).exitCode).toBe(0);
@@ -675,7 +750,7 @@ fi
     expect((await run(id, "pgrep -f simulator-launcher.js")).exitCode).toBe(1);
   });
 
-  test("start-script-skips-metro-without-dependencies", async () => {
+  test("start-script-waits-for-dependencies", async () => {
     const { id, scripts } = await setup({ start_metro: "true" });
     await install(id, scripts);
     await execContainer(id, [
@@ -688,12 +763,159 @@ fi
       filePath: "/tmp/start.sh",
       content: scripts["Expo: Start Script"],
     });
-    const resp = await run(id, "/tmp/start.sh");
+    await writeExecutable({
+      containerId: id,
+      filePath: "/usr/local/bin/npx",
+      content: `#!/usr/bin/env bash
+exec node -e 'require("http").createServer((req, res) => res.end("packager-status:running")).listen(8081)'
+`,
+    });
+    const startLog = `${home}/.coder-modules/coder-labs/expo/logs/start.log`;
+
+    // Dependencies that never appear: the script gives up and says why.
+    const env = { VSCODE_PROXY_URI: proxyURI };
+    const resp = await run(id, "/tmp/start.sh", {
+      ...env,
+      METRO_WAIT_SECONDS: "5",
+    });
     expect(resp.exitCode).toBe(0);
-    const log = await readFileContainer(
-      id,
-      `${home}/.coder-modules/coder-labs/expo/logs/start.log`,
+    expect(await readFileContainer(id, startLog)).toContain(
+      "expo is not installed",
     );
-    expect(log).toContain("expo is not installed");
+
+    // Dependencies that a template installs after the agent starts: Metro
+    // starts once they are there.
+    await run(
+      id,
+      `setsid nohup bash -c 'sleep 3 && mkdir -p ${projectDir}/node_modules/expo' > /dev/null 2>&1 < /dev/null &`,
+    );
+    expect(
+      (await run(id, "/tmp/start.sh", { ...env, METRO_WAIT_SECONDS: "60" }))
+        .exitCode,
+    ).toBe(0);
+    expect(await readFileContainer(id, startLog)).toContain(
+      "Metro is running.",
+    );
+  });
+
+  test("simulator-autostart-shares-one-session", async () => {
+    const { id, scripts } = await setup({
+      simulators: '["ios"]',
+      start_metro: "true",
+      simulator_autostart: '["ios"]',
+    });
+    const stateDir = `${home}/.coder-modules/coder-labs/expo/simulators`;
+    const launcher = await startLauncher(
+      id,
+      scripts,
+      [],
+      "PLATFORMS=ios BUTTONS=ios AUTOSTART=ios",
+    );
+
+    // The session starts once Metro answers, with no page open, and the
+    // button's page may embed it.
+    await launcher.waitForSession("ready");
+    expect((await launcher.session()).autostart).toBe(true);
+    expect(await launcher.calls()).toContain(
+      "--frame-ancestor https://ios--main--ws--alice.apps.example.com",
+    );
+
+    // Its connection is kept per platform, and agents can point another
+    // folder at it. The preview URL, which controls the device, is not printed.
+    expect(await readFileContainer(id, `${stateDir}/ios.env`)).toContain(
+      "EAS_SIMULATOR_SESSION_ID='sess-1'",
+    );
+    const listed = await run(id, `${helper} session`);
+    expect(listed.stdout).toContain("ios\tsess-1\t");
+    expect(listed.stdout).toContain("autostart");
+    expect(listed.stdout).not.toContain("preview.example.com");
+    await run(id, "mkdir -p /tmp/other && echo '{}' > /tmp/other/package.json");
+    expect((await run(id, `${helper} use ios /tmp/other`)).stdout).toContain(
+      "now uses the ios session sess-1",
+    );
+    expect(
+      await readFileContainer(id, "/tmp/other/.env.eas-simulator"),
+    ).toContain(
+      "AGENT_DEVICE_DAEMON_BASE_URL='https://daemon.example.com/sess-1'",
+    );
+
+    // The button shows the same session instead of starting another one, and
+    // the unviewed timeout (3 s here) leaves it running for background jobs.
+    await launcher.post("start");
+    await Bun.sleep(5000);
+    expect((await launcher.session()).status).toBe("ready");
+    expect(await launcher.liveSessions()).toEqual(["sess-1"]);
+
+    // An agent that starts its own is told about the shared one.
+    const env = {
+      CODER_WORKSPACE_ID: "ws-1",
+      CODER_WORKSPACE_AGENT_NAME: "main",
+      PATH: `${scriptBinDir}:/usr/local/bin:/usr/bin:/bin`,
+    };
+    const second = await run(
+      id,
+      `cd /tmp/other && eas simulator:start --platform ios --json`,
+      env,
+    );
+    expect(second.stderr).toContain(
+      "already runs a ios session for background jobs",
+    );
+
+    // The workspace stop ends both, and the saved connection goes too.
+    expect((await launcher.stopWorkspace()).exitCode).toBe(0);
+    expect(await launcher.liveSessions()).toEqual([]);
+    expect((await run(id, `test -e ${stateDir}/ios.env`)).exitCode).not.toBe(0);
+  });
+
+  test("workspace-stop-stops-agent-sessions", async () => {
+    const { id, scripts } = await setup({ simulators: '["ios"]' });
+    const launcher = await startLauncher(id, scripts);
+    const env = {
+      CODER_WORKSPACE_ID: "ws-1",
+      CODER_WORKSPACE_AGENT_NAME: "main",
+      PATH: `${scriptBinDir}:/usr/local/bin:/usr/bin:/bin`,
+    };
+
+    // An agent's session, started with the eas on PATH, gets the workspace's
+    // limits and tag.
+    const started = await run(
+      id,
+      `cd ${projectDir} && eas simulator:start --platform android --json`,
+      env,
+    );
+    expect(started.exitCode).toBe(0);
+    const calls = await launcher.calls();
+    expect(calls).toContain(
+      `simulator:start --platform android --json --tag coder-workspace-ws-1-main --import ${home}/.coder-modules/coder-labs/expo/simulator-start.json`,
+    );
+    expect(
+      JSON.parse(
+        await readFileContainer(
+          id,
+          `${home}/.coder-modules/coder-labs/expo/simulator-start.json`,
+        ),
+      ),
+    ).toEqual({
+      version: 1,
+      start: { "max-duration-minutes": 30, "max-idle-time-minutes": 10 },
+    });
+
+    // A session started another way has no tag, but eas wrote its ID to the
+    // project's session file.
+    await run(
+      id,
+      `touch /tmp/live/untagged-1 && printf 'EAS_SIMULATOR_SESSION_ID=untagged-1\\n' > ${projectDir}/.env.eas-simulator`,
+    );
+
+    // The launcher's monitor leaves sessions it did not start alone.
+    await Bun.sleep(3000);
+    expect((await launcher.liveSessions()).sort()).toEqual([
+      "sess-1",
+      "untagged-1",
+    ]);
+
+    // Stopping the workspace stops them all.
+    expect((await launcher.stopWorkspace()).exitCode).toBe(0);
+    expect(await launcher.liveSessions()).toEqual([]);
   });
 });

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# eas, wrapped by the coder-labs/expo module. `eas simulator:start` gets the
+# workspace's session limits (simulator-start.json) and the workspace tag, so
+# the stop script can end the session when the workspace stops, also when an
+# agent started it. Flags you pass win over the limits.
+
+set -euo pipefail
+
+REAL_EAS='@REAL_EAS@'
+CONNECTION='${ARG_CONNECTION}'
+MODULE_DIR="$HOME/.coder-modules/coder-labs/expo"
+CONFIG="$${MODULE_DIR}/simulator-start.json"
+
+case "$${1:-}" in
+  simulator:start | sim:start) ;;
+  *) exec "$${REAL_EAS}" "$@" ;;
+esac
+
+has_import=false
+non_interactive=false
+env_config=false
+platform=""
+prev=""
+for arg in "$@"; do
+  case "$${arg}" in
+    -h | --help) exec "$${REAL_EAS}" "$@" ;;
+    --import | --import=*) has_import=true ;;
+    --non-interactive | --json) non_interactive=true ;;
+    --out-config-type=env) env_config=true ;;
+    --platform=*) platform="$${arg#--platform=}" ;;
+  esac
+  [ "$${prev}" = "--out-config-type" ] && [ "$${arg}" = "env" ] && env_config=true
+  case "$${prev}" in --platform | -p) platform="$${arg}" ;; esac
+  prev="$${arg}"
+done
+
+# A session that started with the workspace (simulator_autostart) is meant to
+# be shared, so say how to use it before another one starts and bills too.
+if [ -n "$${platform}" ] && grep -qs '"autostart":true' "$${MODULE_DIR}/simulators/$${platform}.json"; then
+  echo "coder-labs/expo: this workspace already runs a $${platform} session for background jobs ('coder-expo session $${platform}'). To use it instead, run 'coder-expo use $${platform}' in your project and then eas simulator:exec. Starting another session." >&2
+fi
+[ -t 0 ] || non_interactive=true
+
+# The same tag as the simulator launcher's: one per workspace agent.
+tag=""
+if [ -n "$${CODER_WORKSPACE_ID:-}" ]; then
+  tag=$(printf 'coder-workspace-%s%s' "$${CODER_WORKSPACE_ID}" "$${CODER_WORKSPACE_AGENT_NAME:+-$${CODER_WORKSPACE_AGENT_NAME}}" | tr '[:upper:]' '[:lower:]')
+fi
+
+extra=()
+if [ -n "$${tag}" ] && ! printf '%s\n' "$@" | grep -qxF "$${tag}"; then
+  extra+=(--tag "$${tag}")
+fi
+if ! $has_import && [ -f "$${CONFIG}" ]; then
+  extra+=(--import "$${CONFIG}")
+fi
+
+# The stop script also looks for session files where sessions were started.
+mkdir -p "$${MODULE_DIR}/logs"
+grep -qxF "$PWD" "$${MODULE_DIR}/projects" 2> /dev/null || printf '%s\n' "$PWD" >> "$${MODULE_DIR}/projects"
+
+cmd="$1"
+shift
+# exec, so signals reach eas: on SIGINT, it stops the session it created.
+if [ "$${CONNECTION}" != "local-egress" ] || ! $non_interactive; then
+  exec "$${REAL_EAS}" "$${cmd}" "$@" "$${extra[@]}"
+fi
+
+# Local egress needs the egress client after the start, so run eas as a child
+# and pass signals on.
+"$${REAL_EAS}" "$${cmd}" "$@" "$${extra[@]}" &
+child=$!
+trap 'kill -INT "$${child}" 2> /dev/null' INT
+trap 'kill -TERM "$${child}" 2> /dev/null' TERM
+status=0
+while kill -0 "$${child}" 2> /dev/null; do
+  status=0
+  wait "$${child}" || status=$?
+done
+
+# With local egress, the egress client must run for the whole session. An
+# interactive start runs it in the same terminal; a non-interactive one (an
+# agent, the simulator launcher) needs it in the background.
+if [ "$${status}" -eq 0 ]; then
+  if $env_config; then
+    echo "coder-labs/expo: run 'eas simulator:egress --config-type env' in this shell for the session's local egress." >&2
+  else
+    nohup "$${REAL_EAS}" simulator:egress >> "$${MODULE_DIR}/logs/egress.log" 2>&1 < /dev/null &
+    echo "$!" >> "$${MODULE_DIR}/egress.pids"
+    echo "coder-labs/expo: started the local egress client in the background (log: $${MODULE_DIR}/logs/egress.log)." >&2
+  fi
+fi
+exit "$${status}"

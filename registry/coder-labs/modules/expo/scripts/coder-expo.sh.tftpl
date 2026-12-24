@@ -10,6 +10,7 @@ APP_SLUG='${ARG_SLUG}'
 CONNECTION='${ARG_CONNECTION}'
 DEFAULT_WORKDIR=$(echo -n '${ARG_WORKDIR}' | base64 -d)
 METRO_LOG="$HOME/.coder-modules/coder-labs/expo/logs/metro.log"
+STATE_DIR="$HOME/.coder-modules/coder-labs/expo/simulators"
 
 usage() {
   cat << EOF
@@ -17,14 +18,21 @@ Usage: coder-expo <command> [args]
 
 Commands:
   start [expo start args]   Start Metro on port $${METRO_PORT} so devices can reach it ($${CONNECTION} connection).
+  start-background          Start Metro in the background with its log in the module's logs folder,
+                            and wait until it is ready.
   connect                   Show QR codes and links for devices, then follow the Metro log.
-                            Starts Metro in the foreground when it is not running.
+                            Starts Metro in the background when it is not running.
   url                       Print the URL devices use to load the app from Metro.
   expo-go-url               Print the exp:// or exps:// link that opens the app in Expo Go.
   dev-client-url [scheme]   Print the deep link that opens the app in a development build.
                             Reads the scheme from the app config when it is omitted.
   env                       Print shell exports that point Expo CLI at the Coder app URL.
   status                    Exit 0 when Metro is running.
+  tag                       Print the tag of this workspace's Expo Simulators sessions.
+  session [platform]        Print the platform, ID and expo.dev page of each session that the
+                            simulator buttons or simulator_autostart started.
+  use <platform> [dir]      Point eas simulator:exec in dir (default: the current directory) at
+                            that session, instead of starting another one.
 
 The project directory is $${DEFAULT_WORKDIR:-the current directory}.
 EOF
@@ -92,7 +100,7 @@ metro_url() {
   fi
   case "$${CONNECTION}" in
     coder) coder_app_url ;;
-    local) echo "http://127.0.0.1:$${METRO_PORT}" ;;
+    local | local-egress) echo "http://127.0.0.1:$${METRO_PORT}" ;;
     tunnel) die "Metro is not running. Start it with 'coder-expo start' to get the tunnel URL." ;;
   esac
 }
@@ -169,13 +177,75 @@ print_qr() {
   ' "$1" "$(project_dir)" 2> /dev/null
 }
 
+# The tag that the simulator launcher and the eas wrapper put on every session,
+# one per workspace agent. EAS stores tags in lowercase.
+session_tag() {
+  [ -n "$${CODER_WORKSPACE_ID:-}" ] || die "CODER_WORKSPACE_ID is not set, so this is not a Coder workspace."
+  printf 'coder-workspace-%s%s\n' "$${CODER_WORKSPACE_ID}" "$${CODER_WORKSPACE_AGENT_NAME:+-$${CODER_WORKSPACE_AGENT_NAME}}" | tr '[:upper:]' '[:lower:]'
+}
+
+# The simulator launcher saves each session it starts (a button's, or one that
+# started with the workspace) in simulators/<platform>.json, and the session's
+# eas connection in simulators/<platform>.env.
+launcher_sessions() {
+  local only="$${1:-}" file
+  for file in "$${STATE_DIR}"/*.json; do
+    [ -f "$${file}" ] || continue
+    [ -z "$${only}" ] || [ "$(basename "$${file}" .json)" = "$${only}" ] || continue
+    node -e '
+      const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+      // previewUrl is left out: it carries the token that controls the device.
+      console.log([process.argv[2], s.id, s.sessionUrl, s.autostart ? "autostart" : "button"].join("\t"));
+    ' "$${file}" "$(basename "$${file}" .json)"
+  done
+}
+
+use_session() {
+  local platform="$${1:-}" dir="$${2:-$PWD}"
+  [ -n "$${platform}" ] || die "usage: coder-expo use <ios|android> [dir]"
+  local env="$${STATE_DIR}/$${platform}.env"
+  [ -f "$${env}" ] || die "no $${platform} session from the simulator launcher is running. Start one with its button, or with eas simulator:start."
+  [ -f "$${dir}/package.json" ] || die "no package.json in $${dir}: eas simulator:exec reads .env.eas-simulator from the project directory."
+  (umask 077 && cp "$${env}" "$${dir}/.env.eas-simulator")
+  exclude_simulator_env "$${dir}"
+  echo "eas simulator:exec in $${dir} now uses the $${platform} session $(sed -n "s/^EAS_SIMULATOR_SESSION_ID='\(.*\)'$/\1/p" "$${env}")."
+}
+
+# Starts Metro detached from the caller, so it keeps running after the
+# terminal or script that started it ends.
+start_background() {
+  require_node
+  if metro_running; then
+    echo "Metro is already running."
+    return 0
+  fi
+  mkdir -p "$(dirname "$${METRO_LOG}")"
+  echo "Starting Metro in $(project_dir). Logs: $${METRO_LOG}"
+  setsid nohup "$0" start "$@" >> "$${METRO_LOG}" 2>&1 < /dev/null &
+  local pid=$! _
+  for _ in $(seq 60); do
+    if metro_running; then
+      echo "Metro is running. Devices load the app from $(metro_url)"
+      return 0
+    fi
+    if ! kill -0 "$${pid}" 2> /dev/null; then
+      echo "WARNING: Metro exited. The end of $${METRO_LOG}:" >&2
+      tail -n 5 "$${METRO_LOG}" >&2
+      return 1
+    fi
+    sleep 2
+  done
+  echo "WARNING: Metro did not report ready within 2 minutes. See $${METRO_LOG}." >&2
+  return 1
+}
+
 # Opened from the module's dashboard button. Metro answers browsers with its
 # raw manifest, so the button opens this terminal view instead.
 connect() {
   if ! metro_running; then
-    echo "Metro is not running. Starting the Expo dev server here. Press Ctrl+C to stop it."
+    echo "Metro is not running. Starting it in the background, so it keeps running when you close this terminal."
+    start_background "$@" || exit 1
     echo
-    start_metro "$@"
   fi
 
   local go_url dev_url=""
@@ -262,12 +332,16 @@ command="$${1:-}"
 
 case "$${command}" in
   start) start_metro "$@" ;;
+  start-background) start_background "$@" ;;
   connect) connect "$@" ;;
   url) metro_url ;;
   expo-go-url) expo_go_url ;;
   dev-client-url) dev_client_url "$@" ;;
   env) print_env ;;
   status) metro_running ;;
+  tag) session_tag ;;
+  session) launcher_sessions "$@" ;;
+  use) use_session "$@" ;;
   exclude-env) exclude_simulator_env "$${1:-$(project_dir)}" ;;
   -h | --help | help | "") usage ;;
   *)

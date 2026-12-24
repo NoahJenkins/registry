@@ -5,6 +5,8 @@ set -euo pipefail
 ARG_WORKDIR=$(echo -n '${ARG_WORKDIR}' | base64 -d)
 ARG_START_METRO='${ARG_START_METRO}'
 ARG_SIMULATORS='${ARG_SIMULATORS}'
+ARG_SIMULATOR_AUTOSTART='${ARG_SIMULATOR_AUTOSTART}'
+ARG_SIMULATOR_SLUGS='${ARG_SIMULATOR_SLUGS}'
 ARG_SIMULATOR_PORT='${ARG_SIMULATOR_PORT}'
 ARG_SIMULATOR_MAX_DURATION='${ARG_SIMULATOR_MAX_DURATION}'
 ARG_SIMULATOR_MAX_IDLE='${ARG_SIMULATOR_MAX_IDLE}'
@@ -12,8 +14,9 @@ ARG_SIMULATOR_UNVIEWED='${ARG_SIMULATOR_UNVIEWED}'
 
 MODULE_DIR="$HOME/.coder-modules/coder-labs/expo"
 HELPER="$${MODULE_DIR}/bin/coder-expo"
-METRO_LOG="$${MODULE_DIR}/logs/metro.log"
 LAUNCHER_LOG="$${MODULE_DIR}/logs/simulator-launcher.log"
+STATE_DIR="$${MODULE_DIR}/simulators"
+SCRIPT_STARTED=$(date +%s)
 
 # Serves the simulator apps. It runs independently of Metro so the apps can
 # explain what is missing when Metro is not running.
@@ -32,7 +35,9 @@ start_simulator_launcher() {
   LAUNCHER_PORT="$${ARG_SIMULATOR_PORT}" \
     PROJECT_DIR="$${ARG_WORKDIR}" \
     MODULE_DIR="$${MODULE_DIR}" \
-    PLATFORMS="$${ARG_SIMULATORS}" \
+    PLATFORMS="$${ARG_SIMULATORS} $${ARG_SIMULATOR_AUTOSTART}" \
+    BUTTONS="$${ARG_SIMULATORS}" \
+    AUTOSTART="$${ARG_SIMULATOR_AUTOSTART}" \
     MAX_DURATION_MINUTES="$${ARG_SIMULATOR_MAX_DURATION}" \
     MAX_IDLE_MINUTES="$${ARG_SIMULATOR_MAX_IDLE}" \
     UNVIEWED_TIMEOUT_MINUTES="$${ARG_SIMULATOR_UNVIEWED}" \
@@ -40,38 +45,71 @@ start_simulator_launcher() {
 }
 
 start_metro() {
-  # A template may clone the project after the agent starts, so wait for it.
-  for _ in $(seq 60); do
-    [ -f "$${ARG_WORKDIR}/package.json" ] && break
+  # A template may clone the project and install its dependencies after the
+  # agent starts, so wait for both.
+  local waited=0
+  while [ "$${waited}" -lt "$${METRO_WAIT_SECONDS:-300}" ]; do
+    [ -f "$${ARG_WORKDIR}/package.json" ] && [ -d "$${ARG_WORKDIR}/node_modules/expo" ] && break
     sleep 5
+    waited=$((waited + 5))
   done
   if [ ! -f "$${ARG_WORKDIR}/package.json" ]; then
-    echo "WARNING: no package.json in $${ARG_WORKDIR} after 5 minutes, so Metro was not started." >&2
+    echo "WARNING: no package.json in $${ARG_WORKDIR} after $${waited} seconds, so Metro was not started." >&2
     return 0
   fi
   if [ ! -d "$${ARG_WORKDIR}/node_modules/expo" ]; then
-    echo "WARNING: expo is not installed in $${ARG_WORKDIR}/node_modules. Install the project's dependencies, then run 'coder-expo start'." >&2
+    echo "WARNING: expo is not installed in $${ARG_WORKDIR}/node_modules after $${waited} seconds. Install the project's dependencies, then run 'coder-expo start'." >&2
     return 0
   fi
+  # Logs to the module's metro.log and waits until Metro is ready.
+  "$${HELPER}" start-background || true
+}
 
-  if "$${HELPER}" status; then
-    echo "Metro is already running."
-    return 0
-  fi
-
-  mkdir -p "$(dirname "$${METRO_LOG}")"
-  echo "Starting Metro in $${ARG_WORKDIR}. Logs: $${METRO_LOG}"
-  # setsid detaches Metro from the script's session so it outlives the script.
-  setsid nohup "$${HELPER}" start > "$${METRO_LOG}" 2>&1 < /dev/null &
-
-  for _ in $(seq 60); do
-    if "$${HELPER}" status; then
-      echo "Metro is running. Devices load the app from $("$${HELPER}" url)"
+# A subdomain app's host name label must fit in 63 characters, or browsers
+# cannot open the button. VSCODE_PROXY_URI has the real host for this agent.
+check_host_labels() {
+  local template="$${VSCODE_PROXY_URI:-}" slug host label
+  case "$${template}" in
+    https://*) ;;
+    http://*)
+      echo "WARNING: the access URL uses http. Expo Simulators embeds the live device only in https pages, so the simulator buttons need an HTTPS wildcard access URL." >&2
+      ;;
+    *)
+      echo "WARNING: the deployment has no wildcard access URL, so the simulator buttons cannot open." >&2
       return 0
+      ;;
+  esac
+  for slug in $${ARG_SIMULATOR_SLUGS}; do
+    host="$${template#*://}"
+    host="$${host%%/*}"
+    host="$${host//\{\{port\}\}/$${slug}}"
+    label="$${host%%.*}"
+    if [ "$${#label}" -gt 63 ]; then
+      echo "WARNING: the host name label $${label} is $${#label} characters, over DNS's 63, so the $${slug} button cannot open. Use a shorter workspace or user name." >&2
     fi
-    sleep 2
   done
-  echo "WARNING: Metro did not report ready within 2 minutes. See $${METRO_LOG}." >&2
+}
+
+# The launcher starts the autostart sessions once Metro answers. Waiting here
+# puts the result in this script's log, and the agent is ready when they are.
+wait_for_autostart() {
+  local platform state waited
+  # A state file from before this start may describe a session that ended; the
+  # launcher saves the file again when it starts or keeps a session.
+  saved_since() { [ -f "$1" ] && [ "$(stat -c %Y "$1")" -ge "$${SCRIPT_STARTED}" ]; }
+  for platform in $${ARG_SIMULATOR_AUTOSTART}; do
+    state="$${STATE_DIR}/$${platform}.json"
+    waited=0
+    while ! saved_since "$${state}" && [ "$${waited}" -lt "$${AUTOSTART_WAIT_SECONDS:-300}" ]; do
+      sleep 5
+      waited=$((waited + 5))
+    done
+    if saved_since "$${state}"; then
+      echo "Expo Simulators: the $${platform} session $(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).id' "$${state}") started with the workspace for background jobs. Agents use it from $${ARG_WORKDIR} with eas simulator:exec (or 'coder-expo use $${platform}' in another folder)."
+    else
+      echo "WARNING: the $${platform} session did not start within $${waited} seconds. See $${LAUNCHER_LOG}." >&2
+    fi
+  done
 }
 
 if [ -z "$${ARG_WORKDIR}" ]; then
@@ -80,8 +118,14 @@ if [ -z "$${ARG_WORKDIR}" ]; then
 fi
 
 if [ -n "$${ARG_SIMULATORS}" ]; then
+  check_host_labels
+fi
+if [ -n "$${ARG_SIMULATORS}$${ARG_SIMULATOR_AUTOSTART}" ]; then
   start_simulator_launcher
 fi
 if [ "$${ARG_START_METRO}" = "true" ]; then
   start_metro
+fi
+if [ -n "$${ARG_SIMULATOR_AUTOSTART}" ]; then
+  wait_for_autostart
 fi

@@ -14,6 +14,16 @@ ARG_SKILLS_ARCHIVE=$(echo -n '${ARG_SKILLS_ARCHIVE}' | base64 -d)
 ARG_NPM_REGISTRY=$(echo -n '${ARG_NPM_REGISTRY}' | base64 -d)
 ARG_HELPER_SCRIPT='${ARG_HELPER_SCRIPT}'
 ARG_LAUNCHER_SCRIPT='${ARG_LAUNCHER_SCRIPT}'
+ARG_EAS_WRAPPER='${ARG_EAS_WRAPPER}'
+ARG_SESSION_CONFIG='${ARG_SESSION_CONFIG}'
+ARG_CODER_SKILL='${ARG_CODER_SKILL}'
+ARG_TOKEN_SOURCE='${ARG_TOKEN_SOURCE}'
+ARG_USER_SECRET_NAME='${ARG_USER_SECRET_NAME}'
+ARG_GITIGNORE_GLOBAL='${ARG_GITIGNORE_GLOBAL}'
+ARG_WRITE_MCP_JSON='${ARG_WRITE_MCP_JSON}'
+ARG_MCP_CONFIG=$(echo -n '${ARG_MCP_CONFIG}' | base64 -d)
+ARG_CONNECTION='${ARG_CONNECTION}'
+ARG_SIMULATOR_DURATION='${ARG_SIMULATOR_DURATION}'
 
 MODULE_DIR="$HOME/.coder-modules/coder-labs/expo"
 BIN_DIR="$${MODULE_DIR}/bin"
@@ -25,6 +35,8 @@ printf "workdir: %s\n" "$${ARG_WORKDIR:-<unset>}"
 printf "agent_skills: %s\n" "$${ARG_AGENT_SKILLS:-<none>}"
 printf "agent_skills_archive_url: %s\n" "$${ARG_SKILLS_ARCHIVE}"
 printf "npm_registry: %s\n" "$${ARG_NPM_REGISTRY:-<npm default>}"
+printf "metro_connection: %s\n" "$${ARG_CONNECTION}"
+printf "token_source: %s\n" "$${ARG_TOKEN_SOURCE}"
 printf "EXPO_TOKEN: %s\n" "$([ -n "$${EXPO_TOKEN:-}" ] && echo set || echo "not set")"
 echo "--------------------------------"
 
@@ -43,15 +55,20 @@ install_helper() {
   chmod +x "$${BIN_DIR}/coder-expo"
   echo "Installed $${BIN_DIR}/coder-expo"
   link_into_script_bin "$${BIN_DIR}/coder-expo" coder-expo
-  if [ -n "$${ARG_LAUNCHER_SCRIPT}" ]; then
-    echo -n "$${ARG_LAUNCHER_SCRIPT}" | base64 -d > "$${MODULE_DIR}/simulator-launcher.js"
-    echo "Installed $${MODULE_DIR}/simulator-launcher.js"
-  fi
+  # The launcher serves the simulator buttons, and its stop-all stops the
+  # workspace's sessions when the workspace stops, so it is always installed.
+  echo -n "$${ARG_LAUNCHER_SCRIPT}" | base64 -d > "$${MODULE_DIR}/simulator-launcher.js"
+  echo "Installed $${MODULE_DIR}/simulator-launcher.js"
+  echo -n "$${ARG_SESSION_CONFIG}" | base64 -d > "$${MODULE_DIR}/simulator-start.json"
 }
+
+REAL_EAS=""
 
 install_eas_cli() {
   if [ "$${ARG_INSTALL_EAS_CLI}" != "true" ]; then
     echo "Skipping EAS CLI installation."
+    # Wrap the eas that the image has, if any.
+    REAL_EAS=$(PATH=$(echo "$PATH" | tr ':' '\n' | grep -vxF -e "$${BIN_DIR}" -e "$${CODER_SCRIPT_BIN_DIR:-$${BIN_DIR}}" | paste -sd: -) command -v eas || true)
     return 0
   fi
   if ! command_exists npm; then
@@ -88,10 +105,21 @@ install_eas_cli() {
     echo "WARNING: EAS CLI is not available." >&2
     return 0
   fi
-  if [ "$${prefix}" = "$${MODULE_DIR}/npm-global" ]; then
-    link_into_script_bin "$${eas_bin}" eas
-  fi
+  REAL_EAS="$${eas_bin}"
   echo "EAS CLI version: $("$${eas_bin}" --version)"
+}
+
+# Puts the eas wrapper first on PATH: every `eas simulator:start` in the
+# workspace, an agent's too, gets the session limits and the workspace tag.
+install_eas_wrapper() {
+  if [ -z "$${REAL_EAS}" ]; then
+    echo "WARNING: eas is not on PATH, so the workspace's simulator session limits are not applied." >&2
+    return 0
+  fi
+  echo -n "$${ARG_EAS_WRAPPER}" | base64 -d | sed "s|@REAL_EAS@|$${REAL_EAS}|" > "$${BIN_DIR}/eas"
+  chmod +x "$${BIN_DIR}/eas"
+  link_into_script_bin "$${BIN_DIR}/eas" eas
+  echo "eas adds the workspace's session limits and tag to simulator:start (wraps $${REAL_EAS})."
 }
 
 install_agent_skills() {
@@ -108,17 +136,23 @@ install_agent_skills() {
   # shellcheck disable=SC2064
   trap "rm -rf '$${tmp}'" RETURN
 
+  local skills="$${ARG_AGENT_SKILLS}" skill src dest count=0
   if ! curl -fsSL "$${ARG_SKILLS_ARCHIVE}" | tar -xz -C "$${tmp}"; then
-    echo "WARNING: could not download $${ARG_SKILLS_ARCHIVE}. Expo agent skills were not installed." >&2
-    return 0
+    echo "WARNING: could not download $${ARG_SKILLS_ARCHIVE}. Only the coder-expo skill was installed." >&2
+    skills=""
   fi
 
   # Coder Agents scans ~/.coder/skills, Claude Code reads ~/.claude/skills, and
   # Codex and other agents read ~/.agents/skills. Copies, not symlinks, because
   # agents refuse skill links that leave their scan root.
   local destinations=("$HOME/.coder/skills" "$HOME/.claude/skills" "$HOME/.agents/skills")
-  local skill src dest
-  for skill in $${ARG_AGENT_SKILLS}; do
+  if [ "$${skills}" = "all" ]; then
+    skills=$(find "$${tmp}" -mindepth 5 -maxdepth 5 -type d -path "*/plugins/*/skills/*" -exec test -f {}/SKILL.md \; -printf '%f\n' | sort -u | tr '\n' ' ')
+  fi
+  # This workspace's setup: the buttons, the eas wrapper, Metro, the limits.
+  mkdir -p "$${tmp}/coder/plugins/coder/skills/coder-expo"
+  echo -n "$${ARG_CODER_SKILL}" | base64 -d > "$${tmp}/coder/plugins/coder/skills/coder-expo/SKILL.md"
+  for skill in $${skills} coder-expo; do
     # The archive unpacks to skills-<ref>/plugins/<plugin>/skills/<skill>.
     src=$(find "$${tmp}" -mindepth 5 -maxdepth 5 -type d -path "*/plugins/*/skills/$${skill}" | head -n 1)
     if [ -z "$${src}" ] || [ ! -f "$${src}/SKILL.md" ]; then
@@ -130,8 +164,10 @@ install_agent_skills() {
       rm -rf "$${dest:?}/$${skill}"
       cp -R "$${src}" "$${dest}/$${skill}"
     done
+    count=$((count + 1))
     echo "Installed Expo skill '$${skill}' for Coder Agents, Claude Code and ~/.agents/skills."
   done
+  echo "Installed $${count} Expo skills."
 }
 
 # eas-cli writes the Expo Simulators session token to .env.eas-simulator in the
@@ -143,9 +179,75 @@ exclude_simulator_env() {
   fi
 }
 
+# The global ignore file covers projects outside workdir, such as one an agent
+# creates.
+ignore_simulator_env_globally() {
+  [ "$${ARG_GITIGNORE_GLOBAL}" = "true" ] || return 0
+  command_exists git || return 0
+  local file
+  file=$(git config --global --get core.excludesFile 2> /dev/null || true)
+  file="$${file/#\~/$HOME}"
+  file="$${file:-$${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore}"
+  if grep -qxF ".env.eas-simulator" "$${file}" 2> /dev/null; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$${file}")"
+  # Start on a new line, so the last rule in the file stays intact.
+  local last=""
+  [ -s "$${file}" ] && last=$(tail -c 1 "$${file}")
+  [ -z "$${last}" ] || echo >> "$${file}"
+  echo ".env.eas-simulator" >> "$${file}"
+  echo "Ignoring .env.eas-simulator in $${file}"
+}
+
+write_mcp_json() {
+  [ "$${ARG_WRITE_MCP_JSON}" = "true" ] && [ -n "$${ARG_WORKDIR}" ] || return 0
+  if ! command_exists node; then
+    echo "WARNING: Node.js was not found, so .mcp.json was not written." >&2
+    return 0
+  fi
+  mkdir -p "$${ARG_WORKDIR}"
+  MCP_CONFIG="$${ARG_MCP_CONFIG}" node -e '
+    const fs = require("fs");
+    const file = process.argv[1];
+    let current = {};
+    try { current = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+    const add = JSON.parse(process.env.MCP_CONFIG);
+    current.mcpServers = { ...(current.mcpServers || {}), ...add.mcpServers };
+    fs.writeFileSync(file, JSON.stringify(current, null, 2) + "\n");
+  ' "$${ARG_WORKDIR}/.mcp.json"
+  echo "Added the Expo MCP server to $${ARG_WORKDIR}/.mcp.json"
+}
+
+# Says where the token comes from and whether Expo accepts it, so a bad token
+# shows here and not when a session fails. Never prints the token.
+check_token() {
+  if [ -z "$${EXPO_TOKEN:-}" ]; then
+    echo "EXPO_TOKEN is not set. To use Expo Simulators, create an Expo access token (https://expo.dev/settings/access-tokens), save it as a Coder user secret, and restart the workspace:"
+    echo "  coder secret create $${ARG_USER_SECRET_NAME} --env EXPO_TOKEN"
+    return 0
+  fi
+  if [ "$${ARG_TOKEN_SOURCE}" = "template" ]; then
+    echo "EXPO_TOKEN is set (the template's token, unless your own Coder user secret replaces it)."
+  else
+    echo "EXPO_TOKEN is set (your Coder user secret)."
+  fi
+  [ -x "$${BIN_DIR}/eas" ] || return 0
+  local who
+  if who=$(cd /tmp && timeout 60 "$${BIN_DIR}/eas" whoami 2> /dev/null | head -n 1) && [ -n "$${who}" ]; then
+    echo "Signed in to Expo as $${who}."
+  else
+    echo "WARNING: Expo did not accept EXPO_TOKEN (eas whoami failed). Check the token, or the network to api.expo.dev." >&2
+  fi
+}
+
 install_helper
 install_eas_cli
+install_eas_wrapper
 install_agent_skills
 exclude_simulator_env
+ignore_simulator_env_globally
+write_mcp_json
+check_token
 
-echo "Expo module installed. Run 'coder-expo --help' to get started."
+echo "Expo module installed: Metro connection $${ARG_CONNECTION}, simulator sessions stop after $${ARG_SIMULATOR_DURATION} minutes at most. Run 'coder-expo --help' to get started."
