@@ -45,6 +45,8 @@ mkdir -p ~/build
 godot --headless --path "$PROJECT" --export-release "Linux" ~/build/game.x86_64
 ```
 
+If the export says `No export template found`, the workspace may still be downloading the templates: read `~/.coder-modules/coder-labs/godot/logs/export-templates.log`.
+
 If the `godot-playtest` command exists, it exports the project for the web, publishes it to the workspace's Playtest app, and prints the link. Players see the new build when they reload. Publish only when the user asks for it: other people may have the link.
 
 ## Edit files safely

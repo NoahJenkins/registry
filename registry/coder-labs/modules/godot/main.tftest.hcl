@@ -54,6 +54,11 @@ run "launcher" {
   }
 
   assert {
+    condition     = coder_app.godot[0].open_in == "tab"
+    error_message = "the editor does not fit in Coder's default 900 pixel wide window"
+  }
+
+  assert {
     condition     = strcontains(local.start_script, "SERVER_ARGS=(--launcher-port 6015 --desktop-app selkies)")
     error_message = "the server should redirect to the desktop app"
   }
@@ -103,6 +108,21 @@ run "playtest" {
   assert {
     condition     = strcontains(local.start_script, "SERVER_ARGS=(--playtest-port 6016)")
     error_message = "the Playtest app needs its server even without an editor"
+  }
+}
+
+run "export_templates_without_editor" {
+  command = plan
+
+  variables {
+    agent_id         = "test-agent"
+    editor           = "none"
+    export_platforms = ["linux"]
+  }
+
+  assert {
+    condition     = output.scripts == ["coder-labs-godot-install_script", "coder-labs-godot-start_script"]
+    error_message = "the start script installs the export templates, so they need one"
   }
 }
 

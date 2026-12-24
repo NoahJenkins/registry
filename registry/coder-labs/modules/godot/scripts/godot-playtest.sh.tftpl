@@ -112,7 +112,11 @@ echo "Exporting \"$preset\" from $PROJECT_DIR ..."
 status=0
 "$GODOT" --headless --path "$PROJECT_DIR" --export-release "$preset" "$build/index.html" > "$LOG" 2>&1 || status=$?
 if [ "$status" -ne 0 ] || [ ! -s "$build/index.html" ]; then
-  grep -E 'ERROR|No export template' "$LOG" | tail -n 15 >&2 || tail -n 15 "$LOG" >&2
+  if grep -q 'No export template' "$LOG"; then
+    tail -n 3 "$MODULE_DIR/logs/export-templates.log" >&2 || true
+    die "the web export templates are not installed yet. The workspace downloads them after its first start, which takes a few minutes."
+  fi
+  grep ERROR "$LOG" | tail -n 15 >&2 || tail -n 15 "$LOG" >&2
   die "the export failed. The full log is $LOG"
 fi
 

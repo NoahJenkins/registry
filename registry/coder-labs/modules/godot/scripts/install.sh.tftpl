@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install Godot, its export templates, and the module's helpers in the home
-# directory. Nothing here needs root.
+# Install Godot and the module's helpers in the home directory. Nothing here
+# needs root. The start script runs this again with --export-templates.
 set -euo pipefail
 
 ARG_INSTALL_GODOT='${ARG_INSTALL_GODOT}'
@@ -24,7 +24,18 @@ die() {
 mkdir -p "$BIN_DIR" "$MODULE_DIR/scripts" "$MODULE_DIR/logs"
 # Downloads are staged here rather than in /tmp, which can be a small tmpfs,
 # and so that finished installs are moved into place on the same filesystem.
-work=$(mktemp -d "$MODULE_DIR/download.XXXXXX")
+# The name is fixed so that a download that was cut off when the workspace
+# stopped is overwritten rather than left in the home directory.
+work="$MODULE_DIR/download"
+if [ "$${1:-}" = --export-templates ]; then
+  work="$MODULE_DIR/download-templates"
+  # An agent that restarts without its workspace can find the last one running.
+  if command -v flock > /dev/null; then
+    exec 8> "$MODULE_DIR/export-templates.lock"
+    flock -n 8 || die "the export templates are already being downloaded."
+  fi
+fi
+mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 
 # fetch <version> <file>: download a release file and check it against the
@@ -69,7 +80,7 @@ PYTHON
 }
 
 install_godot() {
-  local arch name file dir
+  local arch name file dir staged
   case "$(uname -m)" in
     x86_64 | amd64) arch=x86_64 ;;
     aarch64 | arm64) arch=arm64 ;;
@@ -92,14 +103,15 @@ install_godot() {
     echo "Godot $ARG_VERSION is already installed."
   else
     fetch "$ARG_VERSION" "$file"
-    extract "$work/$file" "$work/godot"
+    staged=$(mktemp -d "$work/godot.XXXXXX")
+    extract "$work/$file" "$staged"
     if [ "$ARG_DOTNET" = "true" ]; then
-      mv "$work/godot/$${file%.zip}"/* "$work/godot/"
+      mv "$staged/$${file%.zip}"/* "$staged/"
     fi
-    chmod +x "$work/godot/$name"
+    chmod +x "$staged/$name"
     mkdir -p "$MODULE_DIR/versions"
     rm -rf "$dir"
-    mv "$work/godot" "$dir"
+    mv "$staged" "$dir"
   fi
   GODOT="$dir/$name"
 }
@@ -113,7 +125,7 @@ install_export_templates() {
   # `godot --version` prints 4.8.stable.official.<hash>, or
   # 4.8.stable.mono.official.<hash> for the .NET build. Godot looks templates
   # up by the part before the build name, and releases are tagged 4.8-stable.
-  local reported id version file dir platform
+  local reported id version file dir platform staged
   local missing=() patterns=()
   reported=$("$GODOT" --version | tail -n 1)
   id=$(echo "$reported" | grep -oE '^[0-9]+(\.[0-9]+)+\.[a-z]+[0-9]*(\.mono)?') \
@@ -138,13 +150,14 @@ install_export_templates() {
   fetch "$version" "$file"
   # All platforms share one archive. Keep what is needed: the whole set takes
   # about 2 GB.
-  extract "$work/$file" "$work/export" 'templates/version.txt' 'templates/icudt*' "$${patterns[@]}"
+  staged=$(mktemp -d "$work/export.XXXXXX")
+  extract "$work/$file" "$staged" 'templates/version.txt' 'templates/icudt*' "$${patterns[@]}"
   for platform in "$${missing[@]}"; do
-    compgen -G "$work/export/templates/$platform*" > /dev/null \
+    compgen -G "$staged/templates/$platform*" > /dev/null \
       || die "Godot $version has no export templates for $platform."
   done
   mkdir -p "$dir"
-  mv -f "$work/export/templates"/* "$dir/"
+  mv -f "$staged/templates"/* "$dir/"
   echo "Installed export templates for $${missing[*]} in $dir"
 }
 
@@ -217,6 +230,12 @@ apply_editor_settings() {
   done <<< "$ARG_EDITOR_SETTINGS"
 }
 
+if [ "$${1:-}" = --export-templates ]; then
+  GODOT="$BIN_DIR/godot"
+  install_export_templates
+  exit 0
+fi
+
 if [ "$ARG_INSTALL_GODOT" = "true" ]; then
   install_godot
 else
@@ -256,10 +275,6 @@ DESKTOP
 
 if [ "$ARG_DOTNET" = "true" ] && ! command -v dotnet > /dev/null; then
   echo "WARNING: the .NET SDK (dotnet) was not found. C# projects will not build without it." >&2
-fi
-
-if [ -n "$ARG_EXPORT_PLATFORMS" ]; then
-  install_export_templates
 fi
 
 echo "Godot $("$GODOT" --version | tail -n 1) is ready at $GODOT"

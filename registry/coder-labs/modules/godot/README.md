@@ -29,7 +29,7 @@ module "godot" {
 }
 ```
 
-`desktop_app` adds a **Godot** button to the dashboard. It opens the editor if it is closed, then goes to the desktop. Its value is the slug of the desktop's app: `selkies`, or `kasm-vnc` for KasmVNC. If you set `subdomain = false` on the desktop module, set it here too.
+`desktop_app` adds a **Godot** button to the dashboard. It opens the editor if it is closed, then goes to the desktop. Its value is the slug of the desktop's app: `selkies`, or `kasm-vnc` for KasmVNC. If you set `subdomain = false` on the desktop module, set it here too. The button opens a browser tab, because the editor does not fit in the small window that Coder opens apps in by default; `open_in = "slim-window"` changes that.
 
 To start from a complete workspace, use the [Godot on Docker](https://registry.coder.com/templates/coder-labs/docker-godot) template.
 
@@ -40,7 +40,10 @@ To start from a complete workspace, use the [Godot on Docker](https://registry.c
 - `curl`, and one of `unzip`, `python3`, or `bsdtar`. Godot is installed in the home directory, without `sudo`.
 - `python3` for the Godot and Playtest apps, and a [wildcard access URL](https://coder.com/docs/admin/networking/wildcard-access-url) for the Playtest app.
 - For the editor, a desktop in the image, as [`codercom/example-desktop`](https://hub.docker.com/r/codercom/example-desktop) has, and a module that streams it, such as Selkies or [KasmVNC](https://registry.coder.com/modules/coder/kasmvnc). Selkies needs the Coder deployment to use HTTPS; see [TLS and reverse proxies](https://coder.com/docs/admin/setup#tls--reverse-proxy).
-- OpenGL 3.3 or Vulkan drivers, as in Godot's [system requirements](https://docs.godotengine.org/en/stable/about/system_requirements.html). The Selkies and KasmVNC packages bring Mesa's software drivers with them. If the editor does not start, install `libgl1`, `libegl1`, and `mesa-vulkan-drivers` (Debian and Ubuntu) in the image.
+- 4 GB of memory for the workspace. For a small project, the editor takes about 1 GB, and exporting the game while it is open takes almost as much again.
+- OpenGL 3.3 or Vulkan drivers, as in Godot's [system requirements](https://docs.godotengine.org/en/stable/about/system_requirements.html). The Selkies and KasmVNC packages bring Mesa's software drivers with them, although KasmVNC's are for OpenGL only: without `mesa-vulkan-drivers`, Godot shows projects that use the Forward+ or Mobile renderer in the Compatibility renderer. If the editor does not start, install `libgl1`, `libegl1`, and `mesa-vulkan-drivers` (Debian and Ubuntu) in the image.
+
+Selkies also streams sound, and passes gamepads on to the game. KasmVNC has no sound.
 
 The module takes no credentials. The desktop module's app decides who can open the editor, through Coder's own login, and only the workspace's owner can use the Godot button.
 
@@ -102,7 +105,7 @@ module "godot" {
 }
 ```
 
-In a terminal, `godot-playtest` does the same and prints the link. Builds are served from the workspace, so they can be played only while it runs. Godot cannot export C# projects for the web.
+The first build has to wait until the export templates are downloaded, a few minutes after the first start. In a terminal, `godot-playtest` does the same and prints the link. Builds are served from the workspace, so they can be played only while it runs. Godot cannot export C# projects for the web.
 
 ## VS Code, Cursor, and Other Editors
 
@@ -132,7 +135,7 @@ The extension starts once the user trusts the folder. Godot listens on ports 600
 
 ## Command Line Builds and AI Agents
 
-With `editor = "none"`, the workspace needs no desktop. `export_platforms` installs the [export templates](https://docs.godotengine.org/en/stable/tutorials/export/exporting_projects.html#export-templates) that `godot` needs to build the game: `web`, `linux`, `windows`, `macos`, `android`, `ios`, or `visionos`. They come in one download of more than 1 GB, of which only the chosen platforms are kept.
+With `editor = "none"`, the workspace needs no desktop. `export_platforms` installs the [export templates](https://docs.godotengine.org/en/stable/tutorials/export/exporting_projects.html#export-templates) that `godot` needs to build the game: `web`, `linux`, `windows`, `macos`, `android`, `ios`, or `visionos`. They come in one download of more than 1 GB, of which only the chosen platforms are kept. It runs in the background after the first start, so exporting works a few minutes later than the editor does.
 
 ```tf
 module "godot" {
@@ -151,7 +154,23 @@ mkdir -p ~/build
 godot --headless --path ~/my-game --export-release "Linux" ~/build/my-game.x86_64
 ```
 
-`godot-check` imports the project and fails if a script does not compile. Godot does not create the output directory, and would import a build inside the project as assets. The preset name is one from the project's `export_presets.cfg`. Exporting for Android also needs a JDK and the Android SDK; see [Exporting for Android](https://docs.godotengine.org/en/stable/tutorials/export/exporting_for_android.html).
+`godot-check` imports the project and fails if a script does not compile. Godot does not create the output directory, and would import a build inside the project as assets. The preset name is one from the project's `export_presets.cfg`.
+Exporting for Android also needs OpenJDK 17 and the Android SDK packages that Godot's [Android guide](https://docs.godotengine.org/en/stable/tutorials/export/exporting_for_android.html) lists, in exactly those versions. Install them in the image, and tell Godot where they are:
+
+```tf
+module "godot" {
+  count            = data.coder_workspace.me.start_count
+  source           = "registry.coder.com/coder-labs/godot/coder"
+  version          = "1.0.0"
+  agent_id         = coder_agent.main.id
+  editor           = "none"
+  export_platforms = ["android"]
+  editor_settings = {
+    "export/android/java_sdk_path"    = "/usr/lib/jvm/java-17-openjdk-amd64"
+    "export/android/android_sdk_path" = "/opt/android-sdk"
+  }
+}
+```
 
 The module installs a `godot` skill that teaches AI agents these commands, and how to take screenshots of the game. It goes to `~/.coder/skills`, `~/.claude/skills`, and `~/.agents/skills`, where Coder Agents, Claude Code, and Codex look for skills. `agent_skill = false` leaves it out.
 
@@ -241,5 +260,6 @@ The logs are in `~/.coder-modules/coder-labs/godot/logs/`:
 
 - `install.log` for the download, and `start.log`.
 - `editor.log` for the editor's own output, including why it did not open.
+- `export-templates.log` for the download of the export templates, if a game does not export.
 - `server.log` for the Godot and Playtest apps. They use ports 6015 and 6016, which `launcher_port` and `playtest_port` change.
 - `playtest.log` for the last export that Publish Playtest ran.

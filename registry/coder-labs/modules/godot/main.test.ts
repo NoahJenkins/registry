@@ -40,7 +40,7 @@ afterEach(async () => {
 // serves it on a free port. The scripts download from it with the real curl
 // and check the real checksums.
 const mirror = `
-import hashlib, http.server, os, platform, stat, threading, zipfile
+import hashlib, http.server, os, platform, threading, time, zipfile
 
 root = "/tmp/mirror/4.8-stable"
 os.makedirs(root)
@@ -58,7 +58,7 @@ while [ $# -gt 0 ]; do
   fi
   ARGS+=("$1"); shift
 done
-printf '%s\\\\n' "DISPLAY=$DISPLAY" "XAUTHORITY=$XAUTHORITY" "PULSE=$PULSE_SERVER,$PULSE_RUNTIME_PATH" "\${{ARGS[@]}}" > /tmp/godot-started
+printf '%s\\\\n' "DISPLAY=$DISPLAY" "XAUTHORITY=$XAUTHORITY" "PULSE=$PULSE_SERVER,$PULSE_RUNTIME_PATH" "PRELOAD=$LD_PRELOAD" "\${{ARGS[@]}}" > /tmp/godot-started
 echo started >> /tmp/godot-starts
 [ ! -e /tmp/godot-stays-open ] || sleep 600
 """
@@ -95,6 +95,10 @@ with open(f"{root}/SHA512-SUMS.txt", "w") as sums:
 class Handler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args):
         super().__init__(*args, directory="/tmp/mirror")
+    def do_GET(self):
+        while os.path.exists("/tmp/mirror-stalls") and not os.path.exists("/tmp/mirror-resumes"):
+            time.sleep(0.2)
+        super().do_GET()
     def log_message(self, format, *args):
         with open("/tmp/mirror-requests", "a") as log:
             log.write(self.path + "\\n")
@@ -170,6 +174,12 @@ const setup = async (vars: Record<string, unknown> = {}) => {
   return { id, runScript };
 };
 
+const waitForTemplates = (id: string) =>
+  waitFor(
+    id,
+    `grep -q "Installed export templates" ${root}/logs/export-templates.log`,
+  );
+
 const expectSuccess = (resp: {
   exitCode: number;
   stdout: string;
@@ -199,6 +209,7 @@ time.sleep(3600)
     DISPLAY: ":42.0",
     XAUTHORITY: "/tmp/session-x/Xauthority",
     PULSE_SERVER: "unix:/tmp/session-x/pulse",
+    SELKIES_SESSION_ID: "x",
   });
   await waitFor(id, "[ -S /tmp/.X11-unix/X42 ]");
 };
@@ -237,6 +248,7 @@ describe("godot", () => {
   test("installs the .NET build with its assemblies and templates", async () => {
     const { id, runScript } = await setup({
       dotnet: true,
+      editor: "none",
       export_platforms: '["web"]',
     });
     const resp = await runScript("Install");
@@ -248,6 +260,8 @@ describe("godot", () => {
       `cat "$(dirname "$(readlink -f ${scriptBinDir}/godot)")/GodotSharp/Api/GodotSharp.dll"`,
     );
     expect(assemblies.stdout).toBe("dll");
+    expectSuccess(await runScript("Start"));
+    await waitForTemplates(id);
     expect(
       await readFileContainer(
         id,
@@ -260,6 +274,7 @@ describe("godot", () => {
     const { id, runScript } = await setup({
       install_godot: false,
       godot_version: "4.7-stable",
+      editor: "none",
       export_platforms: '["web"]',
     });
     const missing = await runScript("Install");
@@ -275,15 +290,21 @@ describe("godot", () => {
     expect(
       (await run(id, `readlink -f ${scriptBinDir}/godot`)).stdout.trim(),
     ).toBe("/usr/local/bin/godot4");
+    expectSuccess(await runScript("Start"));
+    await waitForTemplates(id);
     expect(
       await readFileContainer(id, `${templatesDir}/4.8.stable/version.txt`),
     ).toBe("4.8.stable");
   });
 
   test("keeps only the export templates of the chosen platforms", async () => {
-    const vars = { export_platforms: '["web"]' };
-    const { id, runScript } = await setup(vars);
+    const { id, runScript } = await setup({
+      editor: "none",
+      export_platforms: '["web"]',
+    });
     expectSuccess(await runScript("Install"));
+    expectSuccess(await runScript("Start"));
+    await waitForTemplates(id);
     const list = async () =>
       (await run(id, `ls ${templatesDir}/4.8.stable`)).stdout
         .trim()
@@ -294,19 +315,38 @@ describe("godot", () => {
     const more = await runTerraformApply(moduleDir, {
       agent_id: "foo",
       release_url: `http://127.0.0.1:${(await readFileContainer(id, "/tmp/mirror-port")).trim()}`,
+      editor: "none",
       export_platforms: '["web","linux"]',
     });
-    await writeExecutable({
-      containerId: id,
-      filePath: "/tmp/more.sh",
-      content: scriptNamed(more, "Godot: Install Script"),
-    });
-    expectSuccess(await run(id, "/tmp/more.sh"));
+    for (const name of ["Install", "Start"]) {
+      await writeExecutable({
+        containerId: id,
+        filePath: "/tmp/more.sh",
+        content: scriptNamed(more, `Godot: ${name} Script`),
+      });
+      expectSuccess(await run(id, "/tmp/more.sh"));
+    }
+    await waitForTemplates(id);
     expect(await list()).toEqual([
       "linux_release.x86_64",
       "version.txt",
       "web_release.zip",
     ]);
+  });
+
+  test("the start script does not wait for the export templates", async () => {
+    const { id, runScript } = await setup({
+      editor: "none",
+      playtest: true,
+      playtest_port: "16016",
+    });
+    expectSuccess(await runScript("Install"));
+    await run(id, "touch /tmp/mirror-stalls");
+    expectSuccess(await runScript("Start"));
+    await waitFor(id, "curl -fsS http://127.0.0.1:16016/healthz");
+    expect((await run(id, `ls ${templatesDir}`)).exitCode).not.toBe(0);
+    await run(id, "touch /tmp/mirror-resumes");
+    await waitForTemplates(id);
   });
 
   test("applies each editor setting once", async () => {
@@ -466,6 +506,14 @@ describe("godot", () => {
       id,
       `mkdir -p "${projectDir}/.git" && touch "${projectDir}/.git/index.lock" "${projectDir}/project.godot"`,
     );
+    // Selkies passes gamepads on through this library. Any library will do.
+    const interposer = "/usr/lib/selkies_input_interposer.so";
+    expectSuccess(
+      await run(
+        id,
+        `cp "$(ldconfig -p | awk '/libm.so.6/ { print $NF; exit }')" /tmp/lib.so && sudo cp /tmp/lib.so ${interposer}`,
+      ),
+    );
     await startDesktop(id);
     await run(id, "sleep 5");
     expect((await run(id, "ls /tmp/godot-started")).exitCode).not.toBe(0);
@@ -478,6 +526,7 @@ describe("godot", () => {
       "DISPLAY=:42.0",
       "XAUTHORITY=/tmp/session-x/Xauthority",
       "PULSE=unix:/tmp/session-x/pulse,",
+      `PRELOAD=${interposer}`,
       "--editor",
       "--path",
       projectDir,

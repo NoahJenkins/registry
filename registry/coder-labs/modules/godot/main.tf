@@ -44,7 +44,7 @@ variable "dotnet" {
 }
 
 variable "export_platforms" {
-  description = "Platforms to install Godot's export templates for, which exporting a project requires: web, linux, windows, macos, android, ios, or visionos. Godot publishes them as one download of more than 1 GB, of which only these platforms are kept."
+  description = "Platforms to install Godot's export templates for, which exporting a project requires: web, linux, windows, macos, android, ios, or visionos. Godot publishes them as one download of more than 1 GB, of which only these platforms are kept. The editor opens without waiting for it."
   type        = list(string)
   default     = []
 
@@ -179,6 +179,17 @@ variable "subdomain" {
   default     = true
 }
 
+variable "open_in" {
+  description = "Where the Godot and Playtest apps open: 'tab', or 'slim-window' for a small window without navigation controls. The editor needs at least 1024 pixels of width, which is more than that window has at first."
+  type        = string
+  default     = "tab"
+
+  validation {
+    condition     = contains(["tab", "slim-window"], var.open_in)
+    error_message = "open_in must be 'tab' or 'slim-window'."
+  }
+}
+
 variable "order" {
   description = "The order determines the position of the module's apps in the UI presentation. The lowest order is shown first and apps with equal order are sorted by name (ascending order)."
   type        = number
@@ -198,7 +209,7 @@ variable "pre_install_script" {
 }
 
 variable "post_install_script" {
-  description = "Custom script to run after Godot is installed and before the editor opens."
+  description = "Custom script to run after Godot is installed, and before the editor opens and the export templates are downloaded."
   type        = string
   default     = null
 }
@@ -246,8 +257,9 @@ locals {
   })
 
   start_script = templatefile("${path.module}/scripts/start.sh.tftpl", {
-    ARG_EDITOR       = var.editor
-    ARG_OPEN_TIMEOUT = tostring(var.open_timeout)
+    ARG_EDITOR           = var.editor
+    ARG_OPEN_TIMEOUT     = tostring(var.open_timeout)
+    ARG_EXPORT_TEMPLATES = tostring(length(local.export_platforms) > 0)
     ARG_SERVER_ARGS = join(" ", concat(
       local.has_launcher ? ["--launcher-port", tostring(var.launcher_port), "--desktop-app", var.desktop_app] : [],
       var.playtest ? ["--playtest-port", tostring(var.playtest_port)] : [],
@@ -266,7 +278,7 @@ module "coder_utils" {
   pre_install_script  = var.pre_install_script
   install_script      = local.install_script
   post_install_script = var.post_install_script
-  start_script        = var.editor != "none" || var.playtest ? local.start_script : null
+  start_script        = var.editor != "none" || length(local.export_platforms) > 0 ? local.start_script : null
 }
 
 resource "coder_app" "godot" {
@@ -277,6 +289,7 @@ resource "coder_app" "godot" {
   icon         = var.icon
   url          = "http://localhost:${var.launcher_port}"
   subdomain    = var.subdomain
+  open_in      = var.open_in
   share        = "owner"
   order        = var.order
   group        = var.group
@@ -298,6 +311,7 @@ resource "coder_app" "playtest" {
   icon         = "/emojis/1f3ae.png"
   url          = "http://localhost:${var.playtest_port}"
   subdomain    = true
+  open_in      = var.open_in
   share        = var.playtest_share
   order        = var.order
   group        = var.group

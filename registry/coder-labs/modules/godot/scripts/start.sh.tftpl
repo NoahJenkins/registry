@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Start the editor and the server behind the module's dashboard apps. Both run
-# in the background, so a slow or missing desktop does not hold up the
-# workspace.
+# Start the editor and the server behind the module's dashboard apps, and
+# download the export templates. All of it runs in the background: the desktop
+# can be slow or missing, and the templates take minutes to download, while the
+# dashboard can keep every app disabled until the startup scripts are done.
 set -euo pipefail
 
 ARG_EDITOR='${ARG_EDITOR}'
 ARG_OPEN_TIMEOUT='${ARG_OPEN_TIMEOUT}'
+ARG_EXPORT_TEMPLATES='${ARG_EXPORT_TEMPLATES}'
 SERVER_ARGS=(${ARG_SERVER_ARGS})
 
 MODULE_DIR="$HOME/.coder-modules/coder-labs/godot"
@@ -24,4 +26,9 @@ fi
 if [ "$ARG_EDITOR" != none ]; then
   GODOT_DESKTOP_WAIT="$ARG_OPEN_TIMEOUT" nohup "$MODULE_DIR/bin/godot-desktop" > "$LOG_DIR/editor.log" 2>&1 < /dev/null &
   echo "The editor starts once it can. Its log is $LOG_DIR/editor.log"
+fi
+
+if [ "$ARG_EXPORT_TEMPLATES" = true ]; then
+  nohup "$MODULE_DIR/scripts/install.sh" --export-templates > "$LOG_DIR/export-templates.log" 2>&1 < /dev/null &
+  echo "The export templates install in the background. The log is $LOG_DIR/export-templates.log"
 fi

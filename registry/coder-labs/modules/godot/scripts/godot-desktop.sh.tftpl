@@ -17,6 +17,19 @@ done
 MODULE_DIR="$HOME/.coder-modules/coder-labs/godot"
 GODOT="$MODULE_DIR/bin/godot"
 
+# Without /dev/uinput, as in most containers, Selkies passes gamepads on through
+# libraries that an application has to preload. Selkies' own image does that in
+# its entrypoint, which the Coder agent replaces.
+preload_selkies_gamepads() {
+  local lib
+  [ -n "$${SELKIES_SESSION_ID:-}" ] && [ ! -w /dev/uinput ] || return 0
+  for lib in /opt/lib/libudev.so.*-fake /usr/lib{,64,/*-linux-gnu}/selkies_input_interposer.so; do
+    if [ -e "$lib" ] && [[ ":$${LD_PRELOAD:-}:" != *":$lib:"* ]]; then
+      export LD_PRELOAD="$lib$${LD_PRELOAD:+:$LD_PRELOAD}"
+    fi
+  done
+}
+
 # Desktops can keep their X credentials, D-Bus, sound, and gamepad sockets in a
 # per-session directory, and choose the GPU, all through the environment. Take
 # it from a process already running in the session, so that Godot runs as if it
@@ -39,6 +52,7 @@ join_desktop() {
       # The image can set these for a session of its own, which is not running.
       unset "$${!XDG_@}" "$${!DBUS_@}" "$${!PULSE_@}" "$${!PIPEWIRE_@}" XAUTHORITY WAYLAND_DISPLAY
       export "$${found[@]}"
+      preload_selkies_gamepads
       return 0
     fi
   done
