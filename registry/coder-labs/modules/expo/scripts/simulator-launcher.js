@@ -4,10 +4,16 @@
 //
 // Sessions cost simulator minutes, so a monitor loop stops a session when no
 // page has shown it for UNVIEWED_TIMEOUT_MINUTES, notices sessions that ended
-// on their own, and stops sessions tagged with this workspace that the
+// on their own, and stops launcher sessions of this workspace that the
 // launcher does not track. `node simulator-launcher.js stop-all` stops every
-// session of this workspace, including one that is still starting; the module
-// runs it when the workspace stops.
+// session of this workspace, including one that is still starting, the ones
+// agents started with the module's `eas` (same workspace tag), and the ones in
+// .env.eas-simulator files; the module runs it when the workspace stops.
+//
+// Platforms in AUTOSTART get a session when the launcher starts, once Metro
+// answers, for background jobs such as an agent that checks a pull request.
+// Their sessions are not stopped for being unviewed, and the platform's button
+// shows the same session.
 "use strict";
 
 const fs = require("node:fs");
@@ -19,7 +25,14 @@ const config = {
   port: Number(process.env.LAUNCHER_PORT),
   projectDir: process.env.PROJECT_DIR,
   moduleDir: process.env.MODULE_DIR,
-  platforms: (process.env.PLATFORMS || "").split(/\s+/).filter(Boolean),
+  platforms: [
+    ...new Set((process.env.PLATFORMS || "").split(/\s+/).filter(Boolean)),
+  ],
+  // Platforms with a dashboard button, whose page embeds the live device.
+  buttons: (process.env.BUTTONS ?? process.env.PLATFORMS ?? "")
+    .split(/\s+/)
+    .filter(Boolean),
+  autostart: (process.env.AUTOSTART || "").split(/\s+/).filter(Boolean),
   maxDurationMinutes: process.env.MAX_DURATION_MINUTES || "",
   maxIdleMinutes: process.env.MAX_IDLE_MINUTES || "",
   unviewedTimeoutMs: Number(process.env.UNVIEWED_TIMEOUT_MINUTES || 0) * 60000,
@@ -41,13 +54,20 @@ const config = {
 const helper = path.join(config.moduleDir, "bin", "coder-expo");
 const stateDir = path.join(config.moduleDir, "simulators");
 const pidPath = path.join(config.moduleDir, "simulator-launcher.pid");
+// The module's eas wrapper comes first, so launcher sessions get the same
+// defaults (and local egress) as every other session in the workspace.
 const childEnv = {
   ...process.env,
   PATH: [
+    path.join(config.moduleDir, "bin"),
     path.join(config.moduleDir, "npm-global", "bin"),
     process.env.PATH,
   ].join(":"),
 };
+// Sessions an agent starts carry the workspace tag too, so the monitor only
+// stops untracked sessions that also carry this tag. EAS lists the sessions
+// that carry every tag given.
+const launcherTag = "coder-launcher";
 const platformNames = { ios: "iOS Simulator", android: "Android Simulator" };
 // Sessions that have not ended. Anything else means the session is gone.
 const activeStatuses = ["new", "queued", "starting", "in-progress"];
@@ -64,7 +84,7 @@ const run = (command, args, options = {}) =>
       command,
       args,
       {
-        cwd: config.projectDir,
+        cwd: config.projectDir || process.env.HOME || "/",
         env: childEnv,
         maxBuffer: 16 * 1024 * 1024,
         timeout: options.timeout ?? callTimeoutMs,
@@ -106,16 +126,37 @@ const loadState = (platform) => {
 
 const saveState = (platform, session) => {
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const { id, previewUrl, sessionUrl, startedAt } = session;
+  const { id, previewUrl, sessionUrl, startedAt, autostart } = session;
   fs.writeFileSync(
     statePath(platform),
-    JSON.stringify({ id, previewUrl, sessionUrl, startedAt }),
+    JSON.stringify({ id, previewUrl, sessionUrl, startedAt, autostart }),
     { mode: 0o600 },
   );
 };
 
-const clearState = (platform) =>
+// The session's eas connection (the agent-device daemon and its token), as eas
+// wrote it to .env.eas-simulator in the project. Every start rewrites that
+// file, so keep a copy per platform for `coder-expo use <platform>`.
+const envPath = (platform) => path.join(stateDir, `${platform}.env`);
+const saveEnv = (platform, id) => {
+  try {
+    const text = fs.readFileSync(
+      path.join(config.projectDir, ".env.eas-simulator"),
+      "utf8",
+    );
+    if (!text.includes(`EAS_SIMULATOR_SESSION_ID='${id}'`)) return false;
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(envPath(platform), text, { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const clearState = (platform) => {
   fs.rmSync(statePath(platform), { force: true });
+  fs.rmSync(envPath(platform), { force: true });
+};
 
 for (const platform of config.platforms)
   sessions[platform] = loadState(platform);
@@ -128,10 +169,12 @@ const settle = (platform, from, next) => {
 };
 
 // Lists this workspace's sessions that have not ended, or returns null when
-// EAS cannot be asked.
+// EAS cannot be asked. Only the launcher's own sessions, unless `all`.
+let listAll = false;
 const listActive = async () => {
   const args = ["simulator:list", "--json", "--limit", "50"];
   args.push("--tag", config.workspaceTag || "coder");
+  if (!listAll) args.push("--tag", launcherTag);
   for (const status of activeStatuses) args.push("--status", status);
   const result = await run("eas", args);
   if (!result.ok) return null;
@@ -194,6 +237,16 @@ const requestSweep = () => {
   nextSweepAt = 0;
 };
 
+// Expo serves the preview over https and lets only https pages (or
+// http://localhost) embed it.
+const insecureOrigin = (origin) => {
+  const { protocol, hostname } = new URL(origin);
+  return (
+    protocol !== "https:" &&
+    !["localhost", "127.0.0.1", "[::1]"].includes(hostname)
+  );
+};
+
 const start = async (platform, origin) => {
   const session = { status: "starting", startedAt: new Date().toISOString() };
   sessions[platform] = session;
@@ -203,6 +256,12 @@ const start = async (platform, origin) => {
     return settle(platform, session, { status: "error", error, details });
   };
   log(`${platform}: starting a session`);
+
+  if (origin && insecureOrigin(origin)) {
+    return fail(
+      `This page is served over http (${origin}). Expo Simulators shows the live device only in https pages, so the simulator buttons need an HTTPS wildcard access URL on the Coder deployment.`,
+    );
+  }
 
   const problem = await preflight();
   if (session.cancelled) return settle(platform, session, stopped);
@@ -219,13 +278,14 @@ const start = async (platform, origin) => {
     "--expo-go",
     "--open-url",
     openUrl,
-    "--frame-ancestor",
-    origin,
+    ...(origin ? ["--frame-ancestor", origin] : []),
     "--name",
     `Coder ${process.env.CODER_WORKSPACE_NAME || "workspace"} ${platform}`,
     "--tag",
     "coder",
-    ...(config.workspaceTag ? ["--tag", config.workspaceTag] : []),
+    ...(config.workspaceTag
+      ? ["--tag", config.workspaceTag, "--tag", launcherTag]
+      : []),
     "--json",
     "--non-interactive",
   ];
@@ -274,7 +334,10 @@ const start = async (platform, origin) => {
     previewUrl,
     sessionUrl: output.deviceRunSessionUrl,
     startedAt: session.startedAt,
+    autostart: config.autostart.includes(platform),
   };
+  if (!saveEnv(platform, id))
+    log(`${platform}: .env.eas-simulator does not hold session ${id}`);
   try {
     saveState(platform, ready);
   } catch (err) {
@@ -327,6 +390,7 @@ const monitor = async () => {
     if (
       config.unviewedTimeoutMs > 0 &&
       sessions[platform].status === "ready" &&
+      !sessions[platform].autostart &&
       unviewedFor > config.unviewedTimeoutMs
     ) {
       log(
@@ -391,6 +455,54 @@ const monitor = async () => {
   if (results.some((result) => !result.ok)) needsSweep = true;
 };
 
+// The origin of a platform's button page, from the agent's port URL template
+// (https://{{port}}--main--ws--owner.example.com); the slug is the platform.
+// An autostart session lets that page embed it, so the button shows it too.
+const buttonOrigin = (platform) => {
+  if (!config.buttons.includes(platform)) return null;
+  try {
+    const origin = new URL(
+      String(process.env.VSCODE_PROXY_URI).replace("{{port}}", platform),
+    ).origin;
+    return insecureOrigin(origin) ? null : origin;
+  } catch {
+    return null;
+  }
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Starts the autostart sessions one at a time, because each start rewrites
+// .env.eas-simulator, and the last one started is the one eas simulator:exec
+// uses from the project. Waits for Metro first: the template may still be
+// installing the app.
+const autostart = async () => {
+  await runMonitor();
+  for (const platform of config.autostart) {
+    const deadline = Date.now() + 10 * 60 * 1000;
+    let problem = await preflight();
+    while (problem && !shuttingDown && Date.now() < deadline) {
+      await sleep(5000);
+      problem = await preflight();
+    }
+    if (shuttingDown) return;
+    const session = sessions[platform];
+    if (session.status === "ready") {
+      // Still running after a restart of the launcher.
+      log(`${platform}: keeping session ${session.id} for autostart`);
+      saveState(platform, session);
+      continue;
+    }
+    if (busy(platform)) continue;
+    if (problem) {
+      log(`${platform}: autostart gave up: ${problem}`);
+      continue;
+    }
+    log(`${platform}: autostart`);
+    await start(platform, buttonOrigin(platform));
+  }
+};
+
 let monitoring = null;
 const runMonitor = () => {
   monitoring ??= monitor()
@@ -433,6 +545,7 @@ const publicView = (session) => ({
   ended: session.ended,
   stopped: session.stopped,
   unviewed: session.unviewed,
+  autostart: session.autostart,
 });
 
 const handleAPI = async (req, res, url) => {
@@ -526,7 +639,7 @@ const page = (platform) => `<!doctype html>
 <main id="main"></main>
 <script>
   const names = ${JSON.stringify(platformNames)};
-  const platforms = ${JSON.stringify(config.platforms)};
+  const platforms = ${JSON.stringify(config.buttons)};
   const unviewedMinutes = ${JSON.stringify(config.unviewedTimeoutMs / 60000)};
   const platform = new URLSearchParams(location.search).get("platform");
   const $ = (id) => document.getElementById(id);
@@ -558,7 +671,9 @@ const page = (platform) => `<!doctype html>
     if (ready) {
       $("status").textContent = session.stopError
         ? "Expo Simulators did not confirm the stop: " + session.stopError
-        : unviewedMinutes > 0
+        : session.autostart
+          ? "Running in Expo Simulators. Started with the workspace for background jobs; it runs until its idle or duration limit or the workspace stops."
+          : unviewedMinutes > 0
           ? "Running in Expo Simulators. The session stops " + unviewedMinutes + " minutes after you close this page."
           : "Running in Expo Simulators until you stop it or it reaches its idle or duration limit.";
       if (shown !== session.previewUrl) {
@@ -703,33 +818,87 @@ const readPid = () => {
   }
 };
 
+// Session IDs in .env.eas-simulator files: under the project, and where the
+// module's eas started sessions. Sessions started another way, for example
+// with `npx eas-cli`, have no workspace tag, but eas still writes this file.
+const sessionFileIds = () => {
+  const dirs = new Set();
+  try {
+    for (const line of fs
+      .readFileSync(path.join(config.moduleDir, "projects"), "utf8")
+      .split("\n"))
+      if (line.trim()) dirs.add(line.trim());
+  } catch {}
+  const walk = (dir, depth) => {
+    dirs.add(dir);
+    if (depth === 0) return;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {}
+    for (const entry of entries) {
+      if (!entry.isDirectory() || ["node_modules", ".git"].includes(entry.name))
+        continue;
+      walk(path.join(dir, entry.name), depth - 1);
+    }
+  };
+  if (config.projectDir) walk(config.projectDir, 3);
+  const ids = new Set();
+  for (const dir of dirs) {
+    try {
+      const text = fs.readFileSync(
+        path.join(dir, ".env.eas-simulator"),
+        "utf8",
+      );
+      const match = text.match(/^EAS_SIMULATOR_SESSION_ID=["']?([^"'\s]+)/m);
+      if (match) ids.add(match[1]);
+    } catch {}
+  }
+  return [...ids];
+};
+
 // Asks the running launcher to stop its sessions, so a start in progress is
 // cancelled too. When no launcher runs, or it did not finish, stops the
-// sessions in the state files and the untracked ones here.
+// sessions in the state files here. Then stops every other session of this
+// workspace: the ones with its tag and the ones in session files.
 const stopAll = async () => {
   callTimeoutMs = 10000;
   const pid = readPid();
+  let launcherDone = false;
   if (pid && pid !== process.pid && isLauncher(pid)) {
     process.kill(pid, "SIGTERM");
-    // The launcher needs at most about 40s. The stop script has 90s.
+    // The launcher needs at most about 40s. The stop script has 120s.
     const deadline = Date.now() + 45000;
     while (isLauncher(pid) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
-    if (!fs.existsSync(pidPath)) return;
+    launcherDone = !fs.existsSync(pidPath);
   }
-  await Promise.all(
-    config.platforms.map(async (platform) => {
-      sessions[platform] = loadState(platform);
-      const { id } = sessions[platform];
-      if (id && (await stopSession(id)).ok) {
-        clearState(platform);
-        sessions[platform] = { status: "idle" };
-      }
-    }),
-  );
+  if (!launcherDone) {
+    await Promise.all(
+      config.platforms.map(async (platform) => {
+        sessions[platform] = loadState(platform);
+        const { id } = sessions[platform];
+        if (id && (await stopSession(id)).ok) {
+          clearState(platform);
+          sessions[platform] = { status: "idle" };
+        }
+      }),
+    );
+  }
+  listAll = true;
   requestSweep();
   await monitor();
+  const active = await listActive();
+  const activeIds = new Set((active || []).map((s) => s.id));
+  const fileIds = sessionFileIds().filter((id) => !activeIds.has(id));
+  // A session in a file may have ended already, so a failed stop is expected.
+  await Promise.all(
+    fileIds.map(async (id) => {
+      log(`stopping session ${id} from a .env.eas-simulator file`);
+      await stopSession(id);
+    }),
+  );
 };
 
 if (process.argv[2] === "stop-all") {
@@ -742,7 +911,11 @@ if (process.argv[2] === "stop-all") {
     log(
       `simulator launcher listening on 127.0.0.1:${config.port} for ${config.platforms.join(", ")}`,
     );
-    runMonitor();
+    if (config.autostart.length) {
+      autostart().catch((err) => log(`autostart failed: ${err}`));
+    } else {
+      runMonitor();
+    }
     setInterval(runMonitor, config.monitorIntervalMs);
   });
   process.on("SIGTERM", shutdown);

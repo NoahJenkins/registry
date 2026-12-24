@@ -8,7 +8,15 @@ ARG_SIMULATORS='${ARG_SIMULATORS}'
 MODULE_DIR="$HOME/.coder-modules/coder-labs/expo"
 LAUNCHER="$${MODULE_DIR}/simulator-launcher.js"
 
-if [ ! -f "$${LAUNCHER}" ] || ! command -v node > /dev/null 2>&1 || [ -z "$${ARG_WORKDIR}" ]; then
+# Local egress clients that the eas wrapper started in the background.
+if [ -f "$${MODULE_DIR}/egress.pids" ]; then
+  while read -r pid; do
+    kill "$${pid}" 2> /dev/null || true
+  done < "$${MODULE_DIR}/egress.pids"
+  rm -f "$${MODULE_DIR}/egress.pids"
+fi
+
+if [ ! -f "$${LAUNCHER}" ] || ! command -v node > /dev/null 2>&1; then
   exit 0
 fi
 

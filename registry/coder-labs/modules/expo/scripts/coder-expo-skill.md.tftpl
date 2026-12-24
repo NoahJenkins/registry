@@ -1,0 +1,75 @@
+---
+name: coder-expo
+description: "How Expo and Expo Simulators are set up in this Coder workspace: the eas command and its session limits, the workspace's simulator buttons, how devices reach Metro, and what stops a session. Read before eas-simulator, and before you start Metro or an Expo Simulators session here."
+license: MIT
+---
+
+# Expo in this Coder workspace
+
+The `coder-labs/expo` module set up this workspace. Follow the `eas-simulator` skill, with these changes.
+
+## Use `eas`, not `npx eas-cli@latest`
+
+`eas` on PATH is the workspace's pinned eas-cli. Run `eas simulator:start ...`, not `npx --yes eas-cli@latest simulator:start ...`. On `simulator:start`, `eas` adds:
+
+- the workspace limits: at most ${MAX_DURATION} minutes per session, and a stop after ${MAX_IDLE} idle minutes. Pass `--max-duration-minutes` only when the user asks for a longer session.
+- the workspace tag (`coder-expo tag` prints it), so the workspace's sessions can be found, and stopped when the workspace stops.
+
+Use `npx --yes eas-cli@latest` only when `eas <command> --help` shows that a command or flag the skill needs is missing. Sessions started that way get no limits and no tag.
+
+The access token is in `EXPO_TOKEN`. Never print it, and never write it to a file. If it is missing, tell the user to save their Expo access token as a Coder user secret with the environment variable `EXPO_TOKEN`, then restart the workspace.
+
+## Before you start a session
+
+- The project must be linked to an EAS project (`extra.eas.projectId` in the app config). A robot token cannot link one interactively: use `eas init --id <project-id> --non-interactive`, and ask the user for the ID.
+- From the project directory, run `eas simulator:availability --json`. If it says `"available": false`, do not start a session: Expo Simulators needs a paid Expo plan. Say so.
+- Look for a running session first: `eas simulator:list --tag "$(coder-expo tag)" --status in-progress --json`. Reuse it rather than start another one.
+%{ if SIMULATORS != "" ~}
+
+## The simulator buttons
+
+The workspace page has ${SIMULATORS} buttons. Each one starts a session with the app in Expo Go and shows the live device to the user. Sessions from the buttons have the workspace tag and the tag `coder-launcher`. You may use such a session (screenshots, `agent-device` commands with `eas simulator:exec`), but do not stop it unless the user asks: the button page stops it when the user closes it.
+%{ endif ~}
+%{ if AUTOSTART != "" ~}
+
+## A session started with the workspace
+
+This workspace starts a session for each of these platforms when it starts, once Metro is ready: ${AUTOSTART}. It is for you: use it instead of starting another one.
+
+- `coder-expo session` prints each one's platform, ID, and expo.dev page. The page has the screen recording after the session stops.
+- Its connection is in `.env.eas-simulator` in ${WORKDIR}, so `eas simulator:exec ...` from there drives it. Before you work in another folder, run `coder-expo use <platform>` there.
+- The app runs in Expo Go from Metro in ${WORKDIR}. After you change files or check out a branch there, Metro reloads the app; if the screen does not change, run `eas simulator:exec npx --yes agent-device@latest open host.exp.Exponent` and look again.
+- It stops after its idle or duration limit, or when the workspace stops. When your task is done, stop it with `eas simulator:stop --id <id> --non-interactive`, unless the user asks you to keep it.
+%{ endif ~}
+
+## How devices reach Metro here
+
+%{ if CONNECTION == "coder" ~}
+Metro is served through the workspace's Coder app URL. `coder-expo url` prints it, and `coder-expo expo-go-url` prints the link for Expo Go. Start Metro with `coder-expo start-background`, not `npx expo start`, so it gets that URL. A cloud simulator can load the app only when that URL is public.
+%{ endif ~}
+%{ if CONNECTION == "tunnel" ~}
+This workspace uses Expo's tunnel. Start Metro with `coder-expo start-background` (it runs `npx expo start --tunnel --port ${METRO_PORT}`), then `coder-expo expo-go-url` prints the link to open on the device. The tunnel URL is public while Metro runs: anyone with it can load the JavaScript bundle.
+%{ endif ~}
+%{ if CONNECTION == "local" ~}
+Metro stays on localhost (port ${METRO_PORT}) for port forwarding. A cloud simulator cannot reach it: install a build on the device instead, or ask the user to change the template's Metro connection.
+%{ endif ~}
+%{ if CONNECTION == "local-egress" ~}
+This workspace uses local egress (experimental; Expo must enable it for the account). `eas simulator:start` already has `--egress local` and `--egress-allow ${EGRESS_ALLOW}`. Start Metro with `coder-expo start-background` (no tunnel), then start the session with `--open-url "$(coder-expo expo-go-url)"`. With `--non-interactive`, `eas` starts the egress client in the background. If `simulator:start` says local egress is not enabled, tell the user, and install a build instead.
+%{ endif ~}
+`coder-expo status` exits 0 when Metro is running. The Metro log is `~/.coder-modules/coder-labs/expo/logs/metro.log`.
+
+## Driving the device
+
+- Run `eas simulator:exec npx --yes agent-device@latest open <app>` before the first `screenshot` or `snapshot`. For Expo Go, the app is `host.exp.Exponent`.
+- Use `press @eN` on an element from `snapshot -i`, not `tap`.
+
+## Keep the session file out of Git
+
+`.env.eas-simulator` holds a token that controls the device. If the project's `.gitignore` does not list it, add `.env.eas-simulator`.
+
+## Stop what you start
+
+Stop each session you start with `eas simulator:stop --id <id> --non-interactive` when the task is done. Sessions bill by the minute.
+%{ if STOP_ON_STOP ~}
+When the workspace stops, a stop script also stops the workspace's sessions: the ones with the workspace tag and the ones in `.env.eas-simulator` files. It does not run while the workspace is up, so it does not replace your own stop.
+%{ endif ~}
