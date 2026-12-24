@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# studio-desktop: open Android Studio on the workspace's desktop, unless it is
+# already open. Installed by the coder-labs/android-studio module.
+set -euo pipefail
+
+STUDIO_DIR=$(echo -n '${ARG_STUDIO_DIR}' | base64 -d)
+PROJECT_DIR=$(echo -n '${ARG_PROJECT_DIR}' | base64 -d)
+SDK_DIR=$(echo -n '${ARG_SDK_DIR}' | base64 -d)
+MODULE_DIR="$HOME/.coder-modules/coder-labs/android-studio"
+STUDIO_DIR="$${STUDIO_DIR:-$MODULE_DIR/android-studio}"
+STUDIO_DIR="$${STUDIO_DIR/#\~\//$HOME/}"
+PROJECT_DIR="$${PROJECT_DIR/#\~\//$HOME/}"
+export ANDROID_HOME="$${SDK_DIR:-$HOME/Android/Sdk}"
+# Only the module's start script waits for a desktop to appear.
+WAIT_SECONDS="$${STUDIO_DESKTOP_WAIT:-0}"
+
+# Desktops can keep their X credentials, D-Bus and sound sockets in a
+# per-session directory, all through the environment. Take it from a process
+# already running in the session, so that Android Studio runs as if it was
+# started there. Only this user's processes are readable.
+join_desktop() {
+  local env_file entry display found
+  for env_file in /proc/[0-9]*/environ; do
+    display=
+    found=()
+    while IFS= read -r -d '' entry; do
+      [[ "$entry" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+      case "$entry" in
+        PATH=* | HOME=* | PWD=* | OLDPWD=* | SHLVL=* | _=* | CODER_* | ANDROID_HOME=* | STUDIO_DESKTOP_WAIT=*) continue ;;
+        DISPLAY=*) display="$${entry#DISPLAY=}" ;;
+      esac
+      found+=("$entry")
+    done 2> /dev/null < "$env_file" || continue
+    display="$${display#*:}"
+    if [ -n "$display" ] && [ -S "/tmp/.X11-unix/X$${display%%.*}" ]; then
+      unset "$${!XDG_@}" "$${!DBUS_@}" "$${!PULSE_@}" XAUTHORITY WAYLAND_DISPLAY
+      export "$${found[@]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The IDE runs as the native launcher in bin/ or as the bundled JBR's java,
+# both inside STUDIO_DIR.
+studio_running() {
+  local proc exe
+  for proc in /proc/[0-9]*; do
+    exe=$(readlink "$proc/exe" 2> /dev/null) || continue
+    case "$exe" in
+      "$STUDIO_DIR"/bin/* | "$STUDIO_DIR"/jbr/*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+studio_bin() {
+  local bin
+  for bin in "$STUDIO_DIR/bin/studio" "$STUDIO_DIR/bin/studio.sh"; do
+    [ -x "$bin" ] && echo "$bin" && return 0
+  done
+  return 1
+}
+
+if ! STUDIO=$(studio_bin); then
+  echo "Android Studio was not found in $STUDIO_DIR."
+  exit 1
+fi
+
+# Held while waiting, so that opening the app twice in a row does not start
+# two IDEs.
+if command -v flock > /dev/null; then
+  exec 9> "$MODULE_DIR/studio.lock"
+  if ! flock -n 9; then
+    echo "Android Studio is already opening."
+    exit 0
+  fi
+fi
+
+until join_desktop; do
+  if [ "$SECONDS" -ge "$WAIT_SECONDS" ]; then
+    echo "No desktop is running, so Android Studio was not opened. Add a desktop module such as selkies or kasmvnc."
+    exit 1
+  fi
+  sleep 1
+done
+if studio_running; then
+  echo "Android Studio is already open."
+  exit 0
+fi
+
+args=()
+if [ -n "$PROJECT_DIR" ] && [ -d "$PROJECT_DIR" ]; then
+  args+=("$PROJECT_DIR")
+fi
+echo "Opening Android Studio on display $DISPLAY"
+# The settings file turns off the first-run wizard, which would download a
+# second SDK.
+export STUDIO_PROPERTIES="$MODULE_DIR/studio.properties"
+nohup "$STUDIO" "$${args[@]}" 9>&- > "$MODULE_DIR/logs/studio-ide.log" 2>&1 < /dev/null &

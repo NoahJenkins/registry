@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Starts the launcher behind the module's dashboard apps, which also boots the
+# emulator when start_emulator is set, and opens Android Studio when
+# open_on_start is set. Both run in the background, so a slow boot or a
+# missing desktop does not hold up the workspace.
+set -euo pipefail
+
+ARG_SDK_DIR=$(echo -n '${ARG_SDK_DIR}' | base64 -d)
+ARG_LAUNCHER_PORT='${ARG_LAUNCHER_PORT}'
+ARG_EMULATOR='${ARG_EMULATOR}'
+ARG_START_EMULATOR='${ARG_START_EMULATOR}'
+ARG_AVD_NAME='${ARG_AVD_NAME}'
+ARG_GPU='${ARG_GPU}'
+ARG_DESKTOP_APP='${ARG_DESKTOP_APP}'
+ARG_OPEN_ON_START='${ARG_OPEN_ON_START}'
+EMULATOR_ARGS=()
+for arg in ${ARG_EMULATOR_ARGS}; do
+  EMULATOR_ARGS+=("$(echo -n "$arg" | base64 -d)")
+done
+
+export MODULE_DIR="$HOME/.coder-modules/coder-labs/android-studio"
+LOG_DIR="$MODULE_DIR/logs"
+mkdir -p "$LOG_DIR"
+export ANDROID_HOME="$${ARG_SDK_DIR:-$HOME/Android/Sdk}"
+
+NODE=$(command -v node || true)
+if [ -z "$NODE" ] && [ -x "$MODULE_DIR/node/bin/node" ]; then
+  NODE="$MODULE_DIR/node/bin/node"
+fi
+
+if [ -f "$MODULE_DIR/emulator-launcher.js" ]; then
+  if [ -z "$NODE" ]; then
+    echo "WARNING: Node.js was not found, so the Android Studio and Android Emulator apps are unavailable." >&2
+  elif curl -fsS "http://127.0.0.1:$${ARG_LAUNCHER_PORT}/healthz" > /dev/null 2>&1; then
+    echo "The launcher is already running."
+  else
+    echo "Starting the launcher on port $${ARG_LAUNCHER_PORT}. Logs: $LOG_DIR/launcher.log"
+    LAUNCHER_PORT="$${ARG_LAUNCHER_PORT}" \
+      AVD_NAME="$${ARG_AVD_NAME}" \
+      EMULATOR="$${ARG_EMULATOR}" \
+      START_EMULATOR="$${ARG_START_EMULATOR}" \
+      EMULATOR_GPU="$${ARG_GPU}" \
+      EMULATOR_ARGS="$${EMULATOR_ARGS[*]}" \
+      DESKTOP_APP="$${ARG_DESKTOP_APP}" \
+      setsid nohup "$NODE" "$MODULE_DIR/emulator-launcher.js" >> "$LOG_DIR/launcher.log" 2>&1 < /dev/null &
+  fi
+fi
+
+if [ "$ARG_OPEN_ON_START" = true ]; then
+  STUDIO_DESKTOP_WAIT=300 nohup "$MODULE_DIR/bin/studio-desktop" >> "$LOG_DIR/studio.log" 2>&1 < /dev/null &
+  echo "Android Studio opens once the desktop is up. Its log is $LOG_DIR/studio.log"
+fi
